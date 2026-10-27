@@ -1,12 +1,14 @@
 # Warex Carrier UAT API Reference
 
-API v1 · Contract draft · Test access and final label acceptance pending
+API v1 · 27 October 2026 · Test API enabled and verified; partner acceptance pending
 
-This reference describes test rates, test orders and test labels. These endpoints are not yet offered as live services. Test orders cannot be dispatched and do not represent live delivery bookings. Use fictional customer details only.
+This reference describes test rates, test orders and test labels. These endpoints are for integration testing only. Test access is enabled. Rates, test-order creation/replay, tracking and PDF/HTML labels were verified on 27 October 2026. Starshipit acceptance and production delivery onboarding remain pending. Test orders cannot be dispatched and do not represent live delivery bookings. Use fictional customer details only.
 
 ## Connection and access
 
-Base URL placeholder: `https://YOUR_WAREX_API_BASE_URL`
+Base URL: `https://driverapi-production-b594.up.railway.app`
+
+Starshipit calls these Warex endpoints directly. No Starshipit account API key or subscription key is used for this inbound carrier test contract.
 
 Warex supplies the integration URL and a dedicated test API key separately. Send it as `X-API-Key: <TEST_API_KEY>` on every request. Operational API keys do not grant test access. Authorised test identity is determined by the service. Request bodies cannot choose a partner identity or switch between live and test access. Unauthorised requests return `403`.
 
@@ -18,7 +20,7 @@ POST requests use `Content-Type: application/json`. Maximum request size is 64 K
 
 Required body fields: `origin`, `destination`, `parcels`.
 
-Each location requires non-empty string fields `suburb`, `postcode`, `state`, `country`. Postcodes contain four ASCII digits, including leading zeroes. Use `NSW` and ISO country code `AU`. Suburb, state and country are case-insensitive; surrounding and repeated suburb whitespace is normalised. Both pickup and delivery must pass the configured coverage policy. A locality-only policy checks the gazetted locality name, state and country: the supplied postcode is checked for four-digit format only, not validated against the locality. Only localities classified wholly inside coverage are quotable. Outside localities are rejected; ambiguous, boundary-crossing or unknown localities require review. No coverage is inferred from an NSW address alone. No real locality dataset is enabled yet.
+Each location requires non-empty string fields `suburb`, `postcode`, `state`, `country`. Postcodes contain four ASCII digits, including leading zeroes. Use `NSW` and ISO country code `AU`. Suburb, state and country are case-insensitive; surrounding and repeated suburb whitespace is normalised. Both pickup and delivery must pass the configured coverage policy. A locality-only policy checks the gazetted locality name, state and country: the supplied postcode is checked for four-digit format only, not validated against the locality. Only localities classified wholly inside coverage are quotable. Outside localities are rejected; ambiguous, boundary-crossing or unknown localities require review. No coverage is inferred from an NSW address alone. The enabled coverage policy uses the Greater Sydney 33-council boundary. Boundary-crossing, ambiguous and unknown localities require manual review, including the locality named Sydney and The Rocks. Postcode-to-locality matching is not provided.
 
 `parcels` contains 1–100 parcel objects; 100 is a request batching limit. Each parcel supports:
 
@@ -47,12 +49,12 @@ Return-to-sender charges are not included in an outbound rate response. This API
 
 ### Example request
 
-The locality and postcode below are fictional test fixtures, not a serviced address. Use Warex-supplied test locations when access is available.
+Use the following locality fields for a successful quote with your test key. All sender/recipient names, street addresses and contact details in these examples are synthetic; do not dispatch them.
 
 ```json
 {
-  "origin": {"suburb":"Fixture Locality","postcode":"0000","state":"NSW","country":"AU"},
-  "destination": {"suburb":"Fixture Locality","postcode":"0000","state":"NSW","country":"AU"},
+  "origin": {"suburb":"Katoomba","postcode":"2780","state":"NSW","country":"AU"},
+  "destination": {"suburb":"Windsor","postcode":"2756","state":"NSW","country":"AU"},
   "parcels": [
     {"actual_weight_kg":"1","cover_selected":false},
     {"actual_weight_kg":"5.1","cover_selected":false}
@@ -62,7 +64,7 @@ The locality and postcode below are fictional test fixtures, not a serviced addr
 
 ### Response fields
 
-When both locations are supported and no unresolved charge applies, the response is `200`, with `quote_ready:true`, `test:true` and `total_aud`. For the example above under its fictional test coverage, `base_freight_aud` and `total_aud` are both `"13.80"`.
+When both locations are supported and no unresolved charge applies, the response is `200`, with `quote_ready:true`, `test:true` and `total_aud`. For the example above, `base_freight_aud` and `total_aud` are both `"13.80"`.
 
 | Field | Meaning |
 | --- | --- |
@@ -174,3 +176,29 @@ PDF text is reduced to fit within defined areas; if it still cannot fit at the m
 Validation errors use a JSON `error` string. Blocked rate responses instead include `quote_ready:false` and `unresolved_rules`. Unexpected/framework failures may not be JSON: check HTTP status and content type. API responses specify `Cache-Control: no-store`.
 
 Retry an ambiguous creation request with the same idempotency key and identical normalised payload. Do not substitute a new key to retry an unknown outcome. Keep test credentials and customer-like fixture data confidential. Polling limits, retention and deletion procedures will be supplied with test access.
+
+## Integration test checklist
+
+Use your separately supplied test key:
+
+1. Submit the example rates request: expect `200`, base freight and total `13.80`, fuel `0.00`.
+2. Select cover on the 1 kg parcel with `declared_value_aud:"100.50"`: expect cover `1.01`, total `14.81`, GST included.
+3. Change either locality to `Sydney`: expect `409` manual review and no final total. Change it to `Gosford`: expect `422` outside coverage.
+4. Supply `actual_weight_kg:"22.001"`: expect `400`.
+5. Create a test order with the complete rates body plus sender/recipient fields and an `Idempotency-Key`. Expect `201`; replay the identical request and key for `200` with the same tracking number. Change the body with that same key for `409`.
+6. Retrieve the order and tracking, then download both PDF and HTML labels. Confirm one PDF page per parcel, 4×6-inch dimensions, QR identifiers and the test watermark.
+7. Check the label layout, barcode and response format against Starshipit requirements and report any mapping changes needed before live carrier onboarding.
+
+### cURL example
+
+Set `WAREX_TEST_API_KEY` privately in your client environment. Never place its value in source control or shared logs. Save the rates example as `rates.json`.
+
+```sh
+curl --fail-with-body \
+  'https://driverapi-production-b594.up.railway.app/api/v1/uat/rates' \
+  -H "X-API-Key: $WAREX_TEST_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data-binary @rates.json
+```
+
+Test credentials are supplied separately. This reference contains no credential values.
