@@ -1,5 +1,5 @@
 """Exercise actual server wiring with synthetic managers and all startup effects mocked."""
-import ast,os,runpy,subprocess,sys,types,unittest
+import os,runpy,sys,types,unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
 ROOT=Path(__file__).resolve().parents[1]
@@ -23,13 +23,9 @@ class DisabledServerTests(unittest.TestCase):
    self.assertIn('/health',rules);self.assertIn('/api/driver/docs',rules)
    self.assertFalse(any('/uat/' in rule for rule in rules))
    self.assertEqual(client.get('/health').status_code,200)
-   # Existing docs defect: compare unchanged function with HEAD, do not
-   # misreport its pre-existing serialization error as a UAT regression.
-   baseline=subprocess.check_output(['git','show','HEAD:DriverAPI/driver_api_server.py'],cwd=ROOT,text=True)
-   def docs_ast(source):
-    return ast.dump(next(n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name=='api_docs'))
-   self.assertEqual(docs_ast(baseline),docs_ast((ROOT/'DriverAPI/driver_api_server.py').read_text()))
-   with self.assertRaises(TypeError): app.json.dumps(namespace['api_docs']()[0])
+   docs=client.get('/api/driver/docs')
+   self.assertEqual(docs.status_code,200)
+   self.assertIn('password',docs.json['endpoints']['POST /api/driver/login']['body'])
    self.assertEqual(client.post('/api/v1/orders',json={}).status_code,503)
    self.assertEqual(client.post('/api/v1/uat/orders',json={}).status_code,404)
    with patch.object(external,'_EXTERNAL_API_KEY','synthetic-existing-key'):

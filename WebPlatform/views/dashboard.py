@@ -1,4 +1,5 @@
 import re
+from html import escape
 import streamlit as st
 import pandas as pd
 import pydeck as pdk
@@ -20,10 +21,17 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
     # Key Metrics Row
     col1, col2, col3, col4, col5 = st.columns(5)
 
-    total_orders = len(orders_df) if not orders_df.empty else 0
-    pending = len(orders_df[orders_df['status'] == 'pending']) if not orders_df.empty else 0
-    in_transit = len(orders_df[orders_df['status'] == 'in_transit']) if not orders_df.empty else 0
-    delivered = len(orders_df[orders_df['status'] == 'delivered']) if not orders_df.empty else 0
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo('Australia/Sydney')).date().isoformat()
+    if orders_df is None:
+        from data.order_queries import dashboard
+        orders_df, stats = dashboard(data_manager.store.engine, today)
+        total_orders, pending, in_transit, delivered, today_count = stats
+    else:
+        total_orders = len(orders_df)
+        counts = orders_df.status.value_counts() if total_orders else {}
+        pending, in_transit, delivered = (counts.get(k, 0) for k in ('pending','in_transit','delivered'))
+        today_count = int((orders_df.created_at.astype(str).str[:10] == today).sum()) if total_orders else 0
     delivery_rate = round(delivered / total_orders * 100) if total_orders > 0 else 0
     active_drivers = len(drivers_df[drivers_df['status'].isin(['available', 'on_route'])]) if not drivers_df.empty else 0
 
@@ -32,7 +40,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
         <div class="metric-card">
             <div class="metric-value">{total_orders}</div>
             <div class="metric-label">Total Orders</div>
-            <div class="metric-change positive">Today's orders</div>
+            <div class="metric-change positive">{today_count} created today</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -157,7 +165,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
 
                     # Tooltip for drivers
                     tooltip = {
-                        "html": "<b>🚚 {driver_name}</b><br/>{vehicle}<br/>Status: {status}<br/>Active Orders: {active_orders}<br/>Deliveries Today: {deliveries_today}",
+                        "text": "{driver_name} · {vehicle} · {status} · Active {active_orders} · Today {deliveries_today}",
                         "style": {
                             "backgroundColor": "rgba(0,0,0,0.8)",
                             "color": "white",
@@ -190,15 +198,15 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                     # Driver location detail — click a driver to see their location & history
                     st.markdown("---")
                     st.markdown("**📍 View Driver Location & History**")
-                    driver_names = [d['driver_name'] for d in map_data]
-                    selected_driver_name = st.selectbox(
+                    by_id = {d['driver_id']:d for d in map_data}
+                    selection = st.selectbox(
                         "Select a driver to view their location",
-                        ["— select —"] + driver_names,
+                        list(by_id),index=None,format_func=lambda key:f"{by_id[key]['driver_name']} · {key}",
                         key="dashboard_driver_select",
                         label_visibility="collapsed",
                     )
-                    if selected_driver_name and selected_driver_name != "— select —":
-                        selected = next((d for d in map_data if d['driver_name'] == selected_driver_name), None)
+                    if selection:
+                        selected = by_id.get(selection)
                         if selected:
                             lat = selected['lat']
                             lng = selected['lng']
@@ -206,16 +214,16 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                             updated_str = 'Unknown'
                             if 'location_updated_at' in drivers_with_location.columns:
                                 updated_at = drivers_with_location[
-                                    drivers_with_location['name'] == selected_driver_name
+                                    drivers_with_location['driver_id'] == selection
                                 ]['location_updated_at'].values
                                 updated_str = str(updated_at[0])[:19].replace('T', ' ') if len(updated_at) > 0 and pd.notna(updated_at[0]) else 'Unknown'
                             st.markdown(f"""
 <div style="background: rgba(255,255,255,0.05); border-radius: 10px; padding: 14px; margin-top: 8px;">
-    <b>🚚 {selected['driver_name']}</b><br>
-    <span style="color: rgba(255,255,255,0.6);">{selected['vehicle']}</span><br><br>
+    <b>🚚 {escape(str(selected['driver_name']))}</b><br>
+    <span style="color: #52647a;">{escape(str(selected['vehicle']))}</span><br><br>
     📍 <b>Coordinates:</b> {lat:.5f}, {lng:.5f}<br>
     🕐 <b>Last updated:</b> {updated_str}<br><br>
-    <a href="{maps_url}" target="_blank" style="background:#667eea; color:white; padding:6px 14px; border-radius:6px; text-decoration:none; font-size:0.85rem;">
+    <a href="{maps_url}" target="_blank" style="background:#243b57; color:white; padding:6px 14px; border-radius:6px; text-decoration:none; font-size:0.85rem;">
         Open in Google Maps →
     </a>
 </div>
@@ -224,8 +232,12 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                             # ── Driver History ──────────────────────────────────────
                             st.markdown("**📋 Driver Delivery History**")
                             selected_driver_id = selected['driver_id']
-                            if not orders_df.empty and 'driver_id' in orders_df.columns:
-                                driver_orders = orders_df[orders_df['driver_id'] == selected_driver_id]
+                            if selected_driver_id:
+                                if hasattr(data_manager.store, 'engine') and data_manager.data_mode != 'demo':
+                                    from data.order_queries import orders
+                                    driver_orders = orders(data_manager.store.engine, driver=selected_driver_id)[0]
+                                else:
+                                    driver_orders = orders_df[orders_df['driver_id'] == selected_driver_id]
                                 if not driver_orders.empty:
                                     # Summary metrics
                                     h_col1, h_col2, h_col3, h_col4 = st.columns(4)
@@ -269,7 +281,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
         zone_colors = {
             "Inner West": ("#10b981", "rgba(16, 185, 129, 0.2)", "rgba(16, 185, 129, 0.3)"),
             "Eastern Suburbs": ("#fbbf24", "rgba(251, 191, 36, 0.2)", "rgba(251, 191, 36, 0.3)"),
-            "CBD": ("#667eea", "rgba(102, 126, 234, 0.2)", "rgba(102, 126, 234, 0.3)"),
+            "CBD": ("#243b57", "rgba(102, 126, 234, 0.2)", "rgba(102, 126, 234, 0.3)"),
             "South Sydney": ("#ef4444", "rgba(239, 68, 68, 0.2)", "rgba(239, 68, 68, 0.3)"),
             "Inner City": ("#8b5cf6", "rgba(139, 92, 246, 0.2)", "rgba(139, 92, 246, 0.3)"),
         }
@@ -284,12 +296,12 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
         #             (orders_df['suburb'].isin(suburbs)) &
         #             (orders_df['status'].isin(['pending', 'allocated', 'in_transit']))
         #         ])
-        #     color, bg, border = zone_colors.get(zone_name, ("#667eea", "rgba(102, 126, 234, 0.2)", "rgba(102, 126, 234, 0.3)"))
+        #     color, bg, border = zone_colors.get(zone_name, ("#243b57", "rgba(102, 126, 234, 0.2)", "rgba(102, 126, 234, 0.3)"))
         #     with zone_cols[idx]:
         #         st.markdown(f"""
         #         <div style="background: {bg}; padding: 0.75rem 1.25rem; border-radius: 8px; border: 1px solid {border}; text-align: center;">
         #             <div style="font-family: 'Space Mono', monospace; color: {color}; font-weight: 700; font-size: 0.85rem;">{zone_name}</div>
-        #             <div style="font-family: 'DM Sans', sans-serif; color: rgba(255,255,255,0.6); font-size: 0.8rem;">{active_count} active</div>
+        #             <div style="font-family: 'DM Sans', sans-serif; color: #52647a; font-size: 0.8rem;">{active_count} active</div>
         #         </div>
         #         """, unsafe_allow_html=True)
 
@@ -316,7 +328,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                         <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                             <div>
                                 <div class="order-id">{run['run_id']}</div>
-                                <div class="order-customer">{run.get('driver_name', 'Unassigned')} &bull; {run.get('zone', '')}</div>
+                                <div class="order-customer">{run.get('driver_name', 'Unassigned')} &bull; {escape(str(run.get('zone', '')))}</div>
                                 <div class="order-address">{completed}/{total_stops} stops</div>
                             </div>
                             <div style="text-align: right;">
@@ -332,7 +344,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
     with col_right:
         st.markdown('<div class="section-header">Pending Orders</div>', unsafe_allow_html=True)
 
-        if orders_df.empty:
+        if not total_orders:
             st.info("No orders yet. Create your first order.")
         else:
             pending_orders = orders_df[orders_df['status'] == 'pending'].head(6)
@@ -350,8 +362,8 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                         <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                             <div>
                                 <div class="order-id">{order['order_id']}</div>
-                                <div class="order-customer">{order['customer']}</div>
-                                <div class="order-address">{order['address']}, {order['suburb']} {order['postcode']}</div>
+                                <div class="order-customer">{escape(str(order['customer']))}</div>
+                                <div class="order-address">{escape(str(order['address']))}, {escape(str(order['suburb']))} {escape(str(order['postcode']))}</div>
                             </div>
                             <span class="status-badge status-pending">{order['service_level']}</span>
                         </div>
@@ -365,7 +377,8 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
 
         # ── Pending Offline Requests ──────────────────────────────────────────
         if data_manager is not None:
-            pending_offline = data_manager.get_pending_offline_requests()
+            pending_offline = (drivers_df[drivers_df.pending_status == 'offline'].to_dict('records')
+                               if 'pending_status' in drivers_df else [])
             if pending_offline:
                 st.markdown('<div class="section-header" style="color: #f59e0b;">⏳ Pending Offline Requests</div>', unsafe_allow_html=True)
                 for driver in pending_offline:
@@ -374,7 +387,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                         st.markdown(f"""
                         <div style="background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.3);
                                     border-radius: 10px; padding: 12px 16px; margin-bottom: 8px;">
-                            <div style="font-weight: 700; color: #f3f4f6;">{driver['name']}</div>
+                            <div style="font-weight: 700; color: #f3f4f6;">{escape(str(driver['name']))}</div>
                             <div style="font-size: 0.8rem; color: rgba(255,255,255,0.5);">
                                 {driver.get('vehicle_type', '')} &bull; {driver.get('plate', '')}
                                 &bull; requesting to go offline
@@ -385,7 +398,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                         if st.button("✅ Approve", key=f"approve_offline_{driver['driver_id']}",
                                      use_container_width=True):
                             data_manager.approve_driver_offline(driver['driver_id'])
-                            st.success(f"{driver['name']} is now offline.")
+                            st.success(f"{escape(str(driver['name']))} is now offline.")
                             st.rerun()
                 st.markdown("<br>", unsafe_allow_html=True)
 
@@ -403,7 +416,7 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                 <div class="driver-card">
                     <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                         <div>
-                            <div class="driver-name">{driver['name']}{pending_badge}</div>
+                            <div class="driver-name">{escape(str(driver['name']))}{pending_badge}</div>
                             <div class="driver-vehicle">{driver['vehicle_type']} &bull; {driver['plate']}</div>
                         </div>
                         <span class="status-badge {status_class}">{driver['status'].replace('_', ' ')}</span>

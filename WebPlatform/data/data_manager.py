@@ -63,7 +63,8 @@ class DataManager:
         # Never set by the Flask API server — keeps Streamlit out of this class.
         self._mode_override = None  # type: str or None
         # Seed default zones on first init
-        self.store.seed_default_zones()
+        if not database_url or os.getenv("WAREX_SCHEMA_MANAGED") != "1":
+            self.store.seed_default_zones()
 
     @property
     def client(self):
@@ -123,11 +124,16 @@ class DataManager:
                 error_message=wms_result.get('error'),
             )
 
-        self.store.save_order(order_data, wms_response=wms_result, pushed=pushed)
+        from data.outbox import enabled
+        queue = bool(order_data.get('email') and enabled(self.store) and is_email_configured(self))
+        if queue:
+            self.store.save_order(order_data, queue=True)
+        else:
+            self.store.save_order(order_data, wms_response=wms_result, pushed=pushed)
 
         # Send confirmation email if configured and customer has email
         email_sent = False
-        if order_data.get('email') and is_email_configured(self):
+        if not queue and order_data.get('email') and is_email_configured(self):
             result = send_order_confirmation(self, order_data)
             email_sent = result.get('success', False)
 
@@ -155,6 +161,7 @@ class DataManager:
             'tracking_number': tracking_number,
             'wms_pushed': pushed,
             'email_sent': email_sent,
+            'email_queued': queue,
             'mock': self.data_mode == 'demo',
         }
 
@@ -173,7 +180,7 @@ class DataManager:
             error_message=result.get('error'),
         )
 
-        if result.get('success'):
+        if result.get('success') and not hasattr(self.store, 'engine'):
             self.store.save_order(order_data, wms_response=result, pushed=True)
 
         return result
@@ -193,40 +200,33 @@ class DataManager:
             if not result.get('success'):
                 return result
 
-        self.store.update_order_status(order_id, 'failed')
+        self.update_order(order_id, skip_email=True, status='failed')
         return {'success': True}
 
     def allocate_order(self, order_id, driver_name):
-        drivers = self.get_drivers()
-        match = drivers[(drivers['driver_id'] == driver_name) | (drivers['name'] == driver_name)]
-        if len(match) != 1:
-            raise ValueError('Select a unique driver before allocating an order.')
-        self.store.update_order_status(order_id, 'allocated', driver_id=match.iloc[0]['driver_id'])
+        self.allocate_orders([order_id],driver_name)
 
-        # Push notification — look up the driver's actual ID from their name
+    def allocate_orders(self, ids, driver_name):
+        from data.dispatch import DispatchConflict
+        drivers = self.get_drivers()
+        match = drivers[(drivers.driver_id == driver_name) | (drivers.name == driver_name)]
+        if len(match) != 1:
+            raise DispatchConflict('Select a unique driver.')
+        driver = match.iloc[0]['driver_id']
+        if hasattr(self.store,'engine'):
+            self.store.allocate_pending(ids, driver)
+        else:
+            self.store.batch_update_order_status(ids, 'allocated', driver_id=driver)
         try:
             from utils.push_notifications import send_push_notification
-            drivers_df = self.store.get_drivers()
-            if not drivers_df.empty and 'name' in drivers_df.columns:
-                match = drivers_df[drivers_df['name'] == driver_name]
-                if not match.empty:
-                    driver_id = match.iloc[0]['driver_id']
-                    device_token = self.store.get_driver_device_token(driver_id)
-                    if device_token:
-                        logger.warning(f"[push] Sending order notification to {driver_name} ({driver_id})")
-                        send_push_notification(
-                            device_token,
-                            title="📦 New Order Assigned",
-                            body=f"A new order has been assigned to you.",
-                        )
-                    else:
-                        logger.warning(f"[push] No device token for driver {driver_name} ({driver_id})")
-                else:
-                    logger.warning(f"[push] Could not find driver with name '{driver_name}'")
-        except Exception as exc:
-            logger.warning(f"[push] Failed to notify driver {driver_name}: {exc}")
+            token = self.store.get_driver_device_token(driver)
+            if token:
+                send_push_notification(token, title="Delivery assignment",
+                                       body=f"{len(ids)} new deliveries assigned.")
+        except Exception:
+            logger.warning('Push unavailable for assigned driver')
 
-    def update_order(self, order_id, skip_email=False, **fields):
+    def update_order(self, order_id, skip_email=False, expected_driver=None, expected_status=None, **fields):
         """Update order fields (status, zone, driver_id, proof_photo, etc.).
 
         Pass ``skip_email=True`` when the caller will handle email dispatch
@@ -241,23 +241,19 @@ class DataManager:
             if len(matches) != 1:
                 raise ValueError('Select a unique driver.')
             fields['driver_id'] = matches.iloc[0]['driver_id']
+        from data.outbox import enabled
         new_status = fields.get('status') if not skip_email else None
+        queue = bool(new_status and enabled(self.store) and is_email_configured(self))
 
-        # Capture old status before the update so we can detect real changes.
-        old_status = None
-        if new_status:
-            try:
-                current = self.store.get_order_by_id(order_id)
-                if current is not None:
-                    old_status = current.get('status') if hasattr(current, 'get') else current['status']
-            except Exception:
-                pass
-
-        # Step 1 — always update the DB first.  This MUST succeed; any error
-        # here is a real problem and should propagate up to the caller.
-        self.store.update_order_fields(order_id, **fields)
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import update_stop
+            old_status = update_stop(self.store.engine, order_id, fields, expected_driver, expected_status, queue)
+        else:
+            old_status = (self.store.get_order_by_id(order_id) or {}).get('status')
+            self.store.update_order_fields(order_id, **fields)
+            if 'status' in fields:
+                self.access.sync_run_progress()
         if 'status' in fields:
-            self.access.sync_run_progress()
             if fields['status'] == 'delivered':
                 try:
                     from integrations.starshipit import StarshipitSync
@@ -268,7 +264,7 @@ class DataManager:
         # Step 2 — send email only when the status actually transitions to a
         # new value.  Prevents duplicate emails when multiple paths touch the
         # same order (e.g. dashboard sets in_transit, then driver scans).
-        if new_status and new_status != old_status:
+        if not queue and new_status and new_status != old_status:
             try:
                 self._try_send_status_email(order_id, new_status)
             except Exception as exc:
@@ -305,10 +301,10 @@ class DataManager:
             logger.warning(f"[email] skipped for order {order_id}: no customer email on record")
             return
 
-        logger.info(f"[email] sending '{new_status}' notification to {to_email}")
+        logger.info(f"[email] sending '{new_status}' notification for order {order_id}")
         result = send_status_update(self, order_dict, new_status)
         if result.get('success'):
-            logger.info(f"[email] sent successfully to {to_email}")
+            logger.info(f"[email] sent successfully for order {order_id}")
         else:
             logger.warning(f"[email] send failed for order {order_id}: {result.get('error')}")
 
@@ -320,7 +316,7 @@ class DataManager:
         return self.store.get_drivers()
 
     def add_driver(self, driver_data):
-        driver_id = f"DRV-{random.randint(100, 999)}"
+        driver_id = f"DRV-{secrets.token_hex(8).upper()}"
         driver_data['driver_id'] = driver_id
         self.store.save_driver(driver_data)
         return {'success': True, 'driver_id': driver_id}
@@ -373,7 +369,6 @@ class DataManager:
     def get_runs(self):
         if self.data_mode == 'demo':
             return generate_mock_runs(15)
-        self.access.sync_run_progress()
         runs = self.store.get_runs()
         if not runs.empty:
             runs['progress'] = (runs['completed'] / runs['total_stops'].replace(0, 1) * 100).clip(0, 100)
@@ -381,23 +376,20 @@ class DataManager:
 
     def create_run(self, zone, driver_id, driver_name, order_ids):
         today = _now().strftime('%y%m%d')
-        count = self.store.count_runs_today()
-        run_id = f"RUN-{today}-{count + 1:03d}"
-
-        run_data = {
-            'run_id': run_id,
-            'zone': zone,
-            'driver_id': driver_id,
-            'driver_name': driver_name,
-            'status': 'active',
-            'total_stops': len(order_ids),
-            'completed': 0,
-        }
-        self.store.save_run(run_data)
-        self.store.save_run_orders(run_id, order_ids)
-
-        # Batch update all orders to allocated in a single query
-        self.store.batch_update_order_status(order_ids, 'allocated', driver_id=driver_id)
+        run_id = f"RUN-{today}-{secrets.token_hex(6).upper()}"
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import create_run, DispatchConflict
+            try:
+                create_run(self.store.engine, run_id, zone, driver_id, order_ids)
+            except DispatchConflict as exc:
+                return {'success': False, 'error': str(exc)}
+        else:
+            self.store.save_run(dict(run_id=run_id, zone=zone, driver_id=driver_id,
+                                     driver_name=driver_name, status='active',
+                                     total_stops=len(order_ids), completed=0))
+            self.store.save_run_orders(run_id, order_ids)
+            for oid in order_ids:
+                self.store.update_order_status(oid, 'allocated', driver_id=driver_id)
 
         # Push notification — best-effort, never block the run creation
         try:
@@ -418,15 +410,21 @@ class DataManager:
         return {'success': True}
 
     def complete_run(self, run_id):
-        self.store.update_run_status(run_id, 'completed')
-        # Batch mark all orders in this run as delivered
-        run_orders = self.store.get_run_orders(run_id)
-        if not run_orders.empty:
-            self.store.batch_update_order_status(run_orders['order_id'].tolist(), 'delivered')
-            self.store.update_run_progress(run_id, len(run_orders))
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import finish_run
+            with self.store.engine.begin() as conn:
+                return {'success': finish_run(conn, run_id)}
+        orders = self.store.get_run_orders(run_id)
+        if orders.empty or not orders.status.isin(['delivered', 'failed']).all():
+            return {'success': False}
+        self.access.sync_run_progress()
         return {'success': True}
 
     def cancel_run(self, run_id):
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import finish_run
+            with self.store.engine.begin() as conn:
+                return {'success': finish_run(conn, run_id, cancel=True)}
         self.access.cancel_run(run_id)
         return {'success': True}
 
@@ -833,7 +831,12 @@ class DataManager:
         raise RuntimeError("Failed to generate unique tracking number")
 
     def get_order_by_tracking(self, tracking_number):
-        return self.store.get_order_by_tracking(tracking_number)
+        import re
+        parcel = re.fullmatch(r'(WRX-[A-F0-9]{24})-(\d{3})', tracking_number)
+        order = self.store.get_order_by_tracking(parcel[1] if parcel else tracking_number)
+        if parcel and order and not 1 <= int(parcel[2]) <= int(order['parcels']):
+            return None
+        return order
 
     # === Authentication ===
 
@@ -851,13 +854,35 @@ class DataManager:
         user = self.store.get_admin_user(username)
         if not user:
             return None
+        import time
+        from data.recovery import transaction
+        params = dict(user=user['username'], now=int(time.time()), expiry=int(time.time())+900,
+                      old=user['password_hash'], salt=user['salt'])
+        with transaction(self.store) as execute:
+            reserved = execute("""INSERT INTO login_attempts(username,failures,expires)
+                VALUES (:user,1,:expiry) ON CONFLICT(username) DO UPDATE SET
+                failures=CASE WHEN login_attempts.expires<=:now THEN 1 ELSE login_attempts.failures+1 END,
+                expires=CASE WHEN login_attempts.expires<=:now THEN :expiry ELSE login_attempts.expires END
+                WHERE login_attempts.expires<=:now OR login_attempts.failures<6""", params)
+            if not reserved.rowcount:
+                return None
         pw_hash, _ = self._hash_password(password, user['salt'])
         if not secrets.compare_digest(pw_hash, user['password_hash']):
             return None
-        # Create a session token valid for 7 days
         token = secrets.token_urlsafe(32)
-        expires = (_now() + timedelta(days=7)).isoformat()
-        self.store.create_session_token(token, user['username'], expires)
+        now = datetime.utcnow() if hasattr(self.store,'engine') else _now()
+        params.update(token=token, expires=(now+timedelta(hours=12)).isoformat())
+        params['pw'] = pw_hash
+        if not user['salt'].startswith('pbkdf2-600k:'):
+            params['pw'], params['salt'] = self._hash_password(password)
+        with transaction(self.store) as execute:
+            # Prevent issuing a session after a concurrent password reset.
+            if not execute("""UPDATE admin_users SET password_hash=:pw,salt=:salt
+                         WHERE username=:user AND password_hash=:old""", params).rowcount:
+                return None
+            execute('DELETE FROM login_attempts WHERE username=:user',params)
+            execute("""INSERT INTO session_tokens(token,username,expires_at,created_at)
+                    VALUES (:token,:user,:expires,CURRENT_TIMESTAMP)""", params)
         role = str(user.get('role') or 'admin')
         return {'token': token, 'role': role, 'username': user['username']}
 
@@ -881,7 +906,7 @@ class DataManager:
         pw_hash, salt = self._hash_password(password)
         self.store.create_admin_user(username, pw_hash, salt, role='client', company_name=company_name)
         token = secrets.token_urlsafe(32)
-        expires = (_now() + timedelta(days=7)).isoformat()
+        expires = ((datetime.utcnow() if hasattr(self.store,'engine') else _now()) + timedelta(hours=12)).isoformat()
         self.store.create_session_token(token, username, expires)
         return {'success': True, 'token': token, 'role': 'client'}
 
@@ -905,7 +930,7 @@ class DataManager:
         self.store.create_admin_user(username, pw_hash, salt, role='admin')
         # Auto-login: create session token
         token = secrets.token_urlsafe(32)
-        expires = (_now() + timedelta(days=7)).isoformat()
+        expires = ((datetime.utcnow() if hasattr(self.store,'engine') else _now()) + timedelta(hours=12)).isoformat()
         self.store.create_session_token(token, username, expires)
         return {'success': True, 'token': token, 'role': 'admin'}
 
@@ -919,9 +944,9 @@ class DataManager:
         """Admin sends a message to a driver (direction='outbound')."""
         return self.store.save_message(driver_id, driver_name, body, direction='outbound')
 
-    def get_messages_for_driver(self, driver_id):
+    def get_messages_for_driver(self, driver_id, limit=100):
         """Get full conversation thread for a driver."""
-        return self.store.get_messages_for_driver(driver_id)
+        return self.store.get_messages_for_driver(driver_id, limit)
 
     def get_all_messages(self):
         """Get all messages (admin inbox)."""
@@ -943,9 +968,9 @@ class DataManager:
         except Exception:
             return {}
 
-    def mark_messages_read(self, driver_id):
-        """Mark all inbound messages from driver as read."""
+    def mark_messages_read(self, driver_id, thread):
+        """Acknowledge only messages shown in this conversation."""
         try:
-            self.store.mark_messages_read(driver_id)
+            self.store.mark_messages_read(driver_id, [int(m['id']) for m in thread if m['direction']=='inbound' and not m['is_read']])
         except Exception:
             pass

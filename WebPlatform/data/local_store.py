@@ -435,7 +435,7 @@ class LocalStore:
 
     def save_driver(self, driver_data):
         self.conn.execute('''
-            INSERT OR REPLACE INTO drivers
+            INSERT INTO drivers
             (driver_id, name, vehicle_type, plate, status, current_zone, phone,
              deliveries_today, success_rate, rating, active_orders, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -472,6 +472,8 @@ class LocalStore:
         self.conn.commit()
 
     def delete_driver(self, driver_id):
+        self.conn.execute("DELETE FROM driver_tokens WHERE driver_id=?", (driver_id,))
+        self.conn.execute("DELETE FROM driver_credentials WHERE driver_id=?", (driver_id,))
         self.conn.execute("DELETE FROM drivers WHERE driver_id=?", (driver_id,))
         self.conn.commit()
 
@@ -619,7 +621,7 @@ class LocalStore:
 
     def get_run_orders(self, run_id):
         query = '''
-            SELECT ro.*, o.customer, o.address, o.suburb, o.postcode, o.service_level, o.parcels
+            SELECT ro.run_id,ro.order_id,ro.stop_sequence,o.status,o.driver_id,o.state,o.customer, o.address, o.suburb, o.postcode, o.service_level, o.parcels
             FROM run_orders ro
             JOIN orders o ON ro.order_id = o.order_id
             WHERE ro.run_id = ?
@@ -862,15 +864,15 @@ class LocalStore:
     def get_messages_for_driver(self, driver_id, limit=100):
         """Get all messages for a specific driver (conversation thread)."""
         rows = self.conn.execute(
-            "SELECT * FROM messages WHERE driver_id = ? ORDER BY sent_at ASC LIMIT ?",
+            "SELECT * FROM messages WHERE driver_id = ? ORDER BY sent_at DESC, id DESC LIMIT ?",
             (driver_id, limit),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     def get_all_messages(self, limit=500):
         """Get all messages for the admin dashboard."""
         df = pd.read_sql_query(
-            "SELECT * FROM messages ORDER BY sent_at ASC LIMIT ?",
+            "SELECT * FROM messages ORDER BY sent_at DESC, id DESC LIMIT ?",
             self.conn,
             params=(limit,),
         )
@@ -889,13 +891,13 @@ class LocalStore:
             ).fetchone()
         return row['cnt'] if row else 0
 
-    def mark_messages_read(self, driver_id):
-        """Mark all inbound messages from a driver as read."""
-        self.conn.execute(
-            "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='inbound'",
-            (driver_id,),
-        )
-        self.conn.commit()
+    def mark_messages_read(self, driver_id, ids):
+        if ids:
+            self.conn.executemany(
+                "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='inbound' AND id=?",
+                [(driver_id, mid) for mid in ids],
+            )
+            self.conn.commit()
 
     def get_driver_unread_counts(self):
         """Return {driver_id: unread_count} for all drivers with unread messages."""

@@ -1,5 +1,6 @@
 """Account isolation and driver credentials, shared by the web and API services."""
 import hashlib
+import os
 import hmac
 import secrets
 import time
@@ -10,6 +11,9 @@ from sqlalchemy import text
 class AccessStore:
     def __init__(self, store):
         self.store = store
+        if hasattr(store, 'engine') and os.getenv('WAREX_SCHEMA_MANAGED') == '1':
+            return
+        self.execute("CREATE TABLE IF NOT EXISTS login_attempts (username TEXT PRIMARY KEY, failures INTEGER NOT NULL, expires BIGINT NOT NULL)")
         self.execute('CREATE TABLE IF NOT EXISTS partner_accounts (username TEXT PRIMARY KEY, approved INTEGER DEFAULT 0)')
         self.execute('CREATE TABLE IF NOT EXISTS partner_orders (order_id TEXT PRIMARY KEY, username TEXT NOT NULL)')
         self.execute('CREATE TABLE IF NOT EXISTS driver_credentials (driver_id TEXT PRIMARY KEY, password_hash TEXT NOT NULL, failures INTEGER DEFAULT 0, locked_until BIGINT DEFAULT 0)')
@@ -44,15 +48,36 @@ class AccessStore:
         session = self.store.get_session_token(token)
         if not session or not self.approved(session['username']):
             return pd.DataFrame()
-        return pd.DataFrame(self.execute('SELECT o.* FROM orders o JOIN partner_orders p ON p.order_id=o.order_id WHERE p.username=:username ORDER BY o.created_at DESC', {'username':session['username']}, True))
+        instructions = 'o.instructions' if hasattr(self.store, 'engine') else 'o.special_instructions'
+        return pd.DataFrame(self.execute(f"""SELECT o.order_id,o.tracking_number,o.status,o.customer,
+            o.suburb,o.address,o.postcode,o.parcels,o.service_level,o.created_at,{instructions} AS instructions
+            FROM orders o JOIN partner_orders p ON p.order_id=o.order_id
+            JOIN partner_accounts a ON a.username=p.username AND a.approved=1
+            WHERE p.username=:username ORDER BY o.created_at DESC""", {'username':session['username']}, True))
 
     def set_driver_password(self, driver_id, password):
-        if len(password) < 12:
-            raise ValueError('Use a password of at least 12 characters.')
+        if not 12 <= len(password) <= 256:
+            raise ValueError('Use a password of 12 to 256 characters.')
         salt = secrets.token_hex(16)
         digest = hashlib.pbkdf2_hmac('sha256',password.encode(),salt.encode(),600000).hex()
-        self.execute('INSERT INTO driver_credentials(driver_id,password_hash) VALUES (:id,:hash) ON CONFLICT(driver_id) DO UPDATE SET password_hash=excluded.password_hash, failures=0, locked_until=0', {'id':driver_id,'hash':salt+':'+digest})
-        self.execute('DELETE FROM driver_tokens WHERE driver_id=:id', {'id':driver_id})
+        self._change_driver_access(driver_id, salt+':'+digest)
+
+    def disable_driver_access(self, driver_id):
+        self._change_driver_access(driver_id, None)
+
+    def _change_driver_access(self, driver_id, password_hash):
+        from data.recovery import transaction
+        params = dict(id=driver_id, digest=password_hash)
+        with transaction(self.store) as execute:
+            lock = ' FOR UPDATE' if hasattr(self.store, 'engine') else ''
+            if not execute('SELECT 1 FROM drivers WHERE driver_id=:id'+lock, params).fetchone():
+                raise ValueError('Driver no longer exists.')
+            execute('DELETE FROM driver_credentials WHERE driver_id=:id',params)
+            execute('DELETE FROM driver_tokens WHERE driver_id=:id',params)
+            if hasattr(self.store,'engine'):
+                execute('UPDATE drivers SET device_token=NULL WHERE driver_id=:id',params)
+            if password_hash:
+                execute('INSERT INTO driver_credentials(driver_id,password_hash) VALUES (:id,:digest)',params)
 
     def verify_driver(self, driver_id, password):
         rows = self.execute('SELECT * FROM driver_credentials WHERE driver_id=:id', {'id':driver_id}, True)

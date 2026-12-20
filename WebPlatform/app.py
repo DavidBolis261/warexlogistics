@@ -40,15 +40,11 @@ def _render_client_portal(dm, company_name):
         st.markdown("---")
         st.caption(f"Last updated: {datetime.now().strftime('%H:%M:%S')}")
         if st.button("🔄 Refresh", use_container_width=True):
-            st.cache_data.clear()
             st.rerun()
         st.markdown("---")
         if st.button("🚪 Logout", use_container_width=True):
             dm.logout_token(st.session_state.get('session_token'))
-            st.session_state.authenticated = False
-            st.session_state.show_login = False
-            st.session_state.session_token = None
-            st.session_state.user_role = 'admin'
+            st.session_state.clear()
             st.query_params.clear()
             st.rerun()
 
@@ -63,11 +59,16 @@ def _render_client_portal(dm, company_name):
 # ── Logo helpers ──────────────────────────────────────────────────────────────
 _LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'warex_logo.png')
 
+@st.cache_data(show_spinner=False)
 def _load_logo_b64():
     """Return an inline base64 data-URI for the Warex logo, or None."""
     try:
-        with open(_LOGO_PATH, 'rb') as f:
-            return 'data:image/png;base64,' + base64.b64encode(f.read()).decode()
+        import io
+        with Image.open(_LOGO_PATH) as image:
+            image.thumbnail((176, 176))
+            buffer = io.BytesIO()
+            image.save(buffer, 'PNG')
+            return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
     except FileNotFoundError:
         return None
 
@@ -127,9 +128,6 @@ if 'data_manager' not in st.session_state:
 
 dm = st.session_state.data_manager
 
-# Load company name from settings
-company_name = dm.get_setting('company_name', 'Warex Logistics')
-
 # Initialize auth state
 if 'authenticated' not in st.session_state:
     st.session_state.authenticated = False
@@ -140,22 +138,20 @@ if 'session_token' not in st.session_state:
 if 'user_role' not in st.session_state:
     st.session_state.user_role = 'admin'
 
-# Restore session from query param token (survives page refresh)
-if not st.session_state.authenticated:
-    token_from_url = st.query_params.get('token')
-    if token_from_url and dm.validate_session_token(token_from_url):
-        st.session_state.authenticated = True
-        st.session_state.session_token = token_from_url
-        # Restore role — important for clients refreshing the page
-        st.session_state.user_role = dm.get_role_for_token(token_from_url)
+# Authentication stays server-side for the lifetime of this Streamlit session.
+if 'token' in st.query_params:
+    del st.query_params['token']
 
-# Revalidate server-side role on every rerun, never grant admin on lookup failure.
+# Resolve server-side access before rendering, and never trust a role from the client.
+summary = None
+if st.session_state.authenticated and hasattr(dm.store, 'engine'):
+    summary = dm.store.session_summary(st.session_state.get('session_token'))
+company_name = summary.company if summary else dm.get_setting('company_name','Warex Logistics')
 if st.session_state.authenticated:
-    role = dm.get_role_for_token(st.session_state.get('session_token'))
+    role = summary.role if summary else dm.get_role_for_token(st.session_state.get('session_token'))
     if role not in ('admin', 'client'):
-        st.session_state.authenticated = False
-        st.session_state.session_token = None
-        st.query_params.pop('token', None)
+        st.session_state.clear()
+        st.rerun()
     else:
         st.session_state.user_role = role
 
@@ -167,7 +163,7 @@ if 'data_mode' not in st.session_state:
     if wms_config.is_configured:
         st.session_state['data_mode'] = 'Live (push to .wms + local store)'
     else:
-        st.session_state['data_mode'] = 'Local Only (SQLite)'
+        st.session_state['data_mode'] = 'Warex database only'
 
 # Push the selected mode into DataManager so it never needs to read session_state itself
 _raw_mode = st.session_state.get('data_mode', '')
@@ -215,7 +211,7 @@ if not st.session_state.authenticated and st.query_params.get('portal') == 'part
     st.session_state.show_login = True
 
 # First-run setup — no admin exists yet
-if not dm.admin_exists():
+if not st.session_state.authenticated and not dm.admin_exists():
     render_first_run_setup(dm)
     st.stop()
 
@@ -261,7 +257,7 @@ with st.sidebar:
     # Navigation
     # Show unread message count badge
     try:
-        unread_msgs = dm.get_unread_count()
+        unread_msgs = summary.unread if summary else dm.get_unread_count()
     except Exception:
         unread_msgs = 0
     msg_label = f"💬 Messages ({unread_msgs})" if unread_msgs else "💬 Messages"
@@ -288,8 +284,9 @@ with st.sidebar:
         label_visibility="collapsed",
     )
 
-    with st.expander("Quick filters"):
-        zone_filter = st.multiselect("Zones", dm.store.get_zones()['zone_name'].tolist())
+    zone_filter = service_filter = status_filter = []
+    if page == "📋 Orders":
+        zone_filter = st.multiselect("Zones", dm.store.get_zones()['zone_name'].tolist() + ['Unzoned'])
         service_filter = st.multiselect("Service level", ["express", "standard", "economy"])
         status_filter = st.multiselect("Order status", ["pending", "allocated", "in_transit", "delivered", "failed"])
     st.caption("WMS connected" if wms_config.is_configured else "Warehouse integration not connected")
@@ -297,26 +294,33 @@ with st.sidebar:
     st.caption(f"Last updated: {datetime.now().strftime('%H:%M:%S')}")
 
     if st.button("🔄 Refresh Data", use_container_width=True):
-        st.cache_data.clear()
         st.rerun()
 
     st.markdown("---")
 
     if st.button("🚪 Logout", use_container_width=True):
         dm.logout_token(st.session_state.get('session_token'))
-        st.session_state.authenticated = False
-        st.session_state.show_login = False
-        st.session_state.session_token = None
-        st.session_state.user_role = 'admin'
+        st.session_state.clear()
         st.query_params.clear()
         st.rerun()
 
 
-# Read fresh operational data after every action/rerun.
-orders_df = dm.get_orders()
-drivers_df = dm.get_drivers()
-runs_df = dm.get_runs()
-
+# Expensive reads belong to the selected view only.
+from data.order_queries import orders as query_orders
+sql = hasattr(dm.store, 'engine') and dm.data_mode != 'demo'
+if page in ("📊 Dashboard", "📋 Orders", "🚚 Drivers", "🗺️ Route Planning", "📈 Analytics"):
+    drivers_df = dm.get_drivers()
+if page in ("📊 Dashboard", "🗺️ Route Planning"):
+    runs_df = dm.get_runs()
+orders_df = None
+if page == "🗺️ Route Planning" and sql:
+    orders_df, _ = query_orders(dm.store.engine, statuses=['pending','allocated'], unplanned=True)
+elif page == "🚚 Drivers":
+    selected = st.session_state.get('viewing_driver_orders')
+    if selected:
+        orders_df = query_orders(dm.store.engine, driver=selected)[0] if sql else dm.get_orders()
+elif not sql and page in ("📈 Analytics","📊 Dashboard","📋 Orders","🗺️ Route Planning"):
+    orders_df = dm.get_orders()
 
 # HEADER
 with st.container():

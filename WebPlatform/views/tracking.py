@@ -240,10 +240,9 @@ def render_login_page(dm, company_name):
                             st.session_state.show_login    = False
                             st.session_state.session_token = token
                             st.session_state.user_role     = role
-                            st.query_params['token'] = token
                             st.rerun()
                         else:
-                            st.error("Invalid username or password.")
+                            st.error("Sign-in failed. After repeated attempts, wait 15 minutes or reset your password.")
 
             if st.button("Forgot password?", use_container_width=True):
                 st.query_params['portal'] = 'recovery'
@@ -278,7 +277,6 @@ def render_login_page(dm, company_name):
                             st.session_state.show_login    = False
                             st.session_state.session_token = token
                             st.session_state.user_role     = 'client'
-                            st.query_params['token'] = token
                             st.rerun()
                         else:
                             st.error(result.get('error', 'Registration failed.'))
@@ -345,8 +343,6 @@ def render_first_run_setup(dm):
                         st.session_state.show_login = False
                         st.session_state.session_token = token
                         st.session_state.user_role = 'admin'
-                        if token:
-                            st.query_params['token'] = token
                         st.rerun()
                     else:
                         st.error(result.get('error', 'Failed to create account.'))

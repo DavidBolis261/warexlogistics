@@ -31,6 +31,8 @@ def digest(code, email, salt):
 
 
 def ensure_table(dm):
+    if hasattr(dm.store, 'engine') and os.getenv('WAREX_SCHEMA_MANAGED') == '1':
+        return
     dm.access.execute('''CREATE TABLE IF NOT EXISTS admin_recovery (
         username TEXT PRIMARY KEY, token TEXT NOT NULL, issued BIGINT NOT NULL,
         expires BIGINT NOT NULL)''')
@@ -102,4 +104,5 @@ def reset_password(dm, code, password):
         if updated.rowcount != 1:
             return False
         execute('DELETE FROM session_tokens WHERE username=:user', params)
+        execute('DELETE FROM login_attempts WHERE username=:user', params)
     return True

@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 import json
 import os
 import sys
@@ -57,7 +58,54 @@ class LiveCarrier(unittest.TestCase):
         self.assertEqual(row['pickup_suburb'],'KATOOMBA')
         self.assertEqual(row['parcels'],2)
         self.assertIn('Unit 3',row['address'])
-        store.update_order_status(tracking,'in_transit')
+        # Use the real dashboard code in its own service root, then drive the API.
+        script = """
+import os,sys
+from data.data_manager import DataManager
+from data.order_queries import orders
+tracking=sys.argv[1]
+dm=DataManager()
+dm.set_mode('local')
+eligible,_=orders(dm.store.engine,unplanned=True,statuses=['pending','allocated'],search=tracking)
+assert eligible.order_id.tolist()==[tracking]
+assert dm.get_order_by_tracking(tracking+'-002')['tracking_number']==tracking
+assert dm.get_order_by_tracking(tracking+'-003') is None
+driver=dm.add_driver(dict(name='Synthetic driver',phone=tracking))['driver_id']
+dm.access.set_driver_password(driver,'synthetic password')
+run=dm.create_run('Unzoned',driver,'Synthetic driver',[tracking])
+assert run['success']
+print(run['run_id'])
+"""
+        result = subprocess.run([sys.executable,'-c',script,tracking],cwd=Path(__file__).resolve().parents[1]/'WebPlatform',
+            env=dict(PATH=os.environ['PATH'],PYTHONPATH=os.getenv('PYTHONPATH',''),DATABASE_URL=os.environ['WAREX_TEST_PG'],
+                     PYTHONDONTWRITEBYTECODE='1'),capture_output=True,text=True,check=True)
+        run=result.stdout.strip().splitlines()[-1]
+        self.assertEqual(client.get(booking+'/track',headers=headers).json['current_status'],'allocated')
+        from data.data_manager import DataManager
+        from data.access import AccessStore
+        from api.driver_api import create_driver_api
+        manager=DataManager.__new__(DataManager)
+        manager.store=store
+        manager.access=AccessStore(store)
+        manager._mode_override='local'
+        driver_app=Flask('driver')
+        driver_app.testing=True
+        create_driver_api(driver_app,manager)
+        driver=driver_app.test_client()
+        from unittest.mock import patch
+        with patch.dict(os.environ,{'ENABLE_DRIVER_LOGIN':'true'}):
+            login=driver.post('/api/driver/login',json=dict(phone=tracking,password='synthetic password'))
+        self.assertEqual(login.status_code,200)
+        auth={'Authorization':'Bearer '+login.json['token']}
+        self.assertEqual(driver.get('/api/driver/profile',headers=auth).status_code,200)
+        stops=driver.get('/api/driver/runs/'+run+'/stops',headers=auth)
+        self.assertEqual([s['id'] for s in stops.json['stops']],[tracking])
+        update='/api/driver/stops/'+tracking+'/update'
+        with patch('data.data_manager.is_email_configured',return_value=False):
+            self.assertEqual(driver.post(update,headers=auth,json={'status':'inProgress'}).status_code,200)
         self.assertEqual(client.get(booking+'/track',headers=headers).json['current_status'],'in_transit')
-        store.update_order_status(tracking,'delivered')
+        self.assertEqual(driver.post(update,headers=auth,json={'status':'delivered'}).status_code,200)
+        self.assertEqual(driver.post(update,headers=auth,json={'status':'failed'}).status_code,409)
+        self.assertEqual(driver.get('/api/driver/runs?status=active',headers=auth).json['total'],0)
+        self.assertEqual(client.post(url,json=body,headers=headers).json['tracking_number'],tracking)
         self.assertEqual(client.get(booking+'/track',headers=headers).json['current_status'],'delivered')

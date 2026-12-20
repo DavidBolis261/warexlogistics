@@ -92,6 +92,7 @@ def _send_email(config, to_email, subject, html_body):
                 'Authorization': f"Bearer {config['api_key']}",
                 'Content-Type': 'application/json',
                 'Resend-API-Version': '2023-06-1',
+                **({'Idempotency-Key': config['event']} if config.get('event') else {}),
             },
             json={
                 'from': config['from_email'],
@@ -103,7 +104,7 @@ def _send_email(config, to_email, subject, html_body):
         )
 
         if response.status_code in (200, 201):
-            logger.info(f"Email sent to {to_email}: {subject}")
+            logger.info("Transactional email accepted")
             return {'success': True}
         else:
             error_msg = response.text
@@ -112,11 +113,11 @@ def _send_email(config, to_email, subject, html_body):
                 error_msg = error_data.get('message', response.text)
             except Exception:
                 pass
-            logger.error(f"Resend API error ({response.status_code}): {error_msg}")
+            logger.error("Transactional email returned HTTP %d",response.status_code)
             return {'success': False, 'error': error_msg}
 
     except Exception as e:
-        logger.error(f"Failed to send email to {to_email}: {e}")
+        logger.error("Transactional email failed: %s",type(e).__name__)
         return {'success': False, 'error': str(e)}
 
 
@@ -267,7 +268,8 @@ def send_order_confirmation(data_manager, order):
     # e.g. "{company_name} <noreply@example.com>" → "Acme Co <noreply@example.com>"
     config['from_email'] = config['from_email'].replace('{company_name}', company_name)
     tracking_number = order.get('tracking_number', 'N/A')
-    customer = order.get('customer', 'Customer')
+    from html import escape
+    customer = escape(str(order.get('customer') or 'Customer'))
     suburb = order.get('suburb', '')
     postcode = order.get('postcode', '')
     service = order.get('service_level', 'standard').capitalize()
@@ -311,6 +313,7 @@ def send_order_confirmation(data_manager, order):
     subject = f"Order Confirmed - {tracking_number} | {company_name}"
     html_body = _build_email_template(company_name, tracking_number, content_html, tracking_url)
 
+    config['event'] = order.get('_mail_event')
     return _send_email(config, to_email, subject, html_body)
 
 
@@ -337,7 +340,8 @@ def send_status_update(data_manager, order, new_status, proof_photo=None):
     # Resolve {company_name} placeholder that may appear in the from address
     config['from_email'] = config['from_email'].replace('{company_name}', company_name)
     tracking_number = order.get('tracking_number', 'N/A')
-    customer = order.get('customer', 'Customer')
+    from html import escape
+    customer = escape(str(order.get('customer') or 'Customer'))
     status_label = STATUS_LABELS.get(new_status, new_status.replace('_', ' ').capitalize())
 
     domain = (data_manager.get_setting('site_domain', '') or os.environ.get('SITE_DOMAIN', ''))
@@ -416,6 +420,7 @@ def send_status_update(data_manager, order, new_status, proof_photo=None):
     subject = f"{status_label} - {tracking_number} | {company_name}"
     html_body = _build_email_template(company_name, tracking_number, content_html, tracking_url)
 
+    config['event'] = order.get('_mail_event')
     return _send_email(config, to_email, subject, html_body)
 
 

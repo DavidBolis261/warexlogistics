@@ -62,7 +62,8 @@ class DataManager:
         # Never set by the Flask API server — keeps Streamlit out of this class.
         self._mode_override = None  # type: str or None
         # Seed default zones on first init
-        self.store.seed_default_zones()
+        if not database_url or os.getenv("WAREX_SCHEMA_MANAGED") != "1":
+            self.store.seed_default_zones()
 
     @property
     def client(self):
@@ -184,7 +185,7 @@ class DataManager:
             raise ValueError('Select a unique driver before allocating an order.')
         self.store.update_order_status(order_id, 'allocated', driver_id=match.iloc[0]['driver_id'])
 
-    def update_order(self, order_id, skip_email=False, **fields):
+    def update_order(self, order_id, skip_email=False, expected_driver=None, expected_status=None, **fields):
         """Update order fields (status, zone, driver_id, proof_photo, etc.).
 
         Pass ``skip_email=True`` when the caller will handle email dispatch
@@ -199,22 +200,19 @@ class DataManager:
             if len(matches) != 1:
                 raise ValueError('Select a unique driver.')
             fields['driver_id'] = matches.iloc[0]['driver_id']
+        from data.outbox import enabled
         new_status = fields.get('status') if not skip_email else None
+        queue = bool(new_status and enabled(self.store) and is_email_configured(self))
 
-        # Capture old status before the update so we can detect real changes.
-        old_status = None
-        if new_status:
-            try:
-                current = self.store.get_order_by_id(order_id)
-                if current is not None:
-                    old_status = current.get('status') if hasattr(current, 'get') else current['status']
-            except Exception:
-                pass
-
-        # Step 1 — always update the DB first.
-        self.store.update_order_fields(order_id, **fields)
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import update_stop
+            old_status = update_stop(self.store.engine, order_id, fields, expected_driver, expected_status, queue)
+        else:
+            old_status = (self.store.get_order_by_id(order_id) or {}).get('status')
+            self.store.update_order_fields(order_id, **fields)
+            if 'status' in fields:
+                self.access.sync_run_progress()
         if 'status' in fields:
-            self.access.sync_run_progress()
             if fields['status'] == 'delivered':
                 try:
                     from integrations.starshipit import StarshipitSync
@@ -225,7 +223,7 @@ class DataManager:
         # Step 2 — send email only when the status actually transitions to a
         # new value.  Skips duplicate emails when e.g. the dashboard sets
         # in_transit and then the driver scans the same package.
-        if new_status and new_status != old_status:
+        if not queue and new_status and new_status != old_status:
             try:
                 self._try_send_status_email(order_id, new_status)
             except Exception as exc:
@@ -262,10 +260,10 @@ class DataManager:
             logger.warning(f"[email] skipped for order {order_id}: no customer email on record")
             return
 
-        logger.info(f"[email] sending '{new_status}' notification to {to_email}")
+        logger.info(f"[email] sending '{new_status}' notification for order {order_id}")
         result = send_status_update(self, order_dict, new_status)
         if result.get('success'):
-            logger.info(f"[email] sent successfully to {to_email}")
+            logger.info(f"[email] sent successfully for order {order_id}")
         else:
             logger.warning(f"[email] send failed for order {order_id}: {result.get('error')}")
 
@@ -277,7 +275,7 @@ class DataManager:
         return self.store.get_drivers()
 
     def add_driver(self, driver_data):
-        driver_id = f"DRV-{random.randint(100, 999)}"
+        driver_id = f"DRV-{secrets.token_hex(8).upper()}"
         driver_data['driver_id'] = driver_id
         self.store.save_driver(driver_data)
         return {'success': True, 'driver_id': driver_id}
@@ -323,7 +321,6 @@ class DataManager:
     def get_runs(self):
         if self.data_mode == 'demo':
             return generate_mock_runs(15)
-        self.access.sync_run_progress()
         runs = self.store.get_runs()
         if not runs.empty:
             runs['progress'] = (runs['completed'] / runs['total_stops'].replace(0, 1) * 100).clip(0, 100)
@@ -331,24 +328,20 @@ class DataManager:
 
     def create_run(self, zone, driver_id, driver_name, order_ids):
         today = _now().strftime('%y%m%d')
-        count = self.store.count_runs_today()
-        run_id = f"RUN-{today}-{count + 1:03d}"
-
-        run_data = {
-            'run_id': run_id,
-            'zone': zone,
-            'driver_id': driver_id,
-            'driver_name': driver_name,
-            'status': 'active',
-            'total_stops': len(order_ids),
-            'completed': 0,
-        }
-        self.store.save_run(run_data)
-        self.store.save_run_orders(run_id, order_ids)
-
-        # Update each order's status to allocated
-        for oid in order_ids:
-            self.store.update_order_status(oid, 'allocated', driver_id=driver_id)
+        run_id = f"RUN-{today}-{secrets.token_hex(6).upper()}"
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import create_run, DispatchConflict
+            try:
+                create_run(self.store.engine, run_id, zone, driver_id, order_ids)
+            except DispatchConflict as exc:
+                return {'success': False, 'error': str(exc)}
+        else:
+            self.store.save_run(dict(run_id=run_id, zone=zone, driver_id=driver_id,
+                                     driver_name=driver_name, status='active',
+                                     total_stops=len(order_ids), completed=0))
+            self.store.save_run_orders(run_id, order_ids)
+            for oid in order_ids:
+                self.store.update_order_status(oid, 'allocated', driver_id=driver_id)
 
         return {'success': True, 'run_id': run_id}
 
@@ -357,16 +350,21 @@ class DataManager:
         return {'success': True}
 
     def complete_run(self, run_id):
-        self.store.update_run_status(run_id, 'completed')
-        # Mark all orders in this run as delivered
-        run_orders = self.store.get_run_orders(run_id)
-        if not run_orders.empty:
-            for _, ro in run_orders.iterrows():
-                self.store.update_order_status(ro['order_id'], 'delivered')
-            self.store.update_run_progress(run_id, len(run_orders))
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import finish_run
+            with self.store.engine.begin() as conn:
+                return {'success': finish_run(conn, run_id)}
+        orders = self.store.get_run_orders(run_id)
+        if orders.empty or not orders.status.isin(['delivered', 'failed']).all():
+            return {'success': False}
+        self.access.sync_run_progress()
         return {'success': True}
 
     def cancel_run(self, run_id):
+        if hasattr(self.store, 'engine'):
+            from data.dispatch import finish_run
+            with self.store.engine.begin() as conn:
+                return {'success': finish_run(conn, run_id, cancel=True)}
         self.access.cancel_run(run_id)
         return {'success': True}
 

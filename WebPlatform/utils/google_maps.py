@@ -68,7 +68,7 @@ def geocode_address(address: str, suburb: str = '', state: str = 'NSW', postcode
             return (location['lat'], location['lng'])
 
     except Exception as e:
-        print(f"Geocoding error for {full_address}: {e}")
+        print("Map service unavailable", type(e).__name__)
 
     return None
 
@@ -119,7 +119,7 @@ def get_route_polyline(waypoints: List[Dict[str, float]]) -> Optional[str]:
             return data['routes'][0]['overview_polyline']['points']
 
     except Exception as e:
-        print(f"Routing error: {e}")
+        print("Map service unavailable", type(e).__name__)
 
     return None
 
@@ -157,7 +157,7 @@ def calculate_distance_matrix(origins: List[Dict[str, float]], destinations: Lis
         return response.json()
 
     except Exception as e:
-        print(f"Distance matrix error: {e}")
+        print("Map service unavailable", type(e).__name__)
 
     return None
 

@@ -25,7 +25,7 @@ class AccessTests(unittest.TestCase):
             pass
         self.dm=Manager();self.dm.store=self.store;self.dm.access=self.access
         self.dm.get_drivers=self.store.get_drivers
-        self.dm.update_order=lambda order_id,**kwargs:self.store.update_order_fields(order_id,**{k:v for k,v in kwargs.items() if k!='skip_email'})
+        self.dm.update_order=lambda order_id,**kwargs:self.store.update_order_fields(order_id,**{k:v for k,v in kwargs.items() if k not in ('skip_email','expected_status','expected_driver')})
         self.app=Flask(__name__);create_driver_api(self.app,self.dm)
         self.client=self.app.test_client()
         self.env=patch.dict(os.environ,{'ENABLE_DRIVER_LOGIN':'true'});self.env.start()
@@ -91,7 +91,14 @@ class AccessTests(unittest.TestCase):
             self.assertEqual([x['id'] for x in stops.json['stops']],['o1'])
             self.assertEqual(client.get('/api/driver/runs/unknown/stops',headers=headers).json['stops'],[])
             import base64
-            photo=base64.b64encode(b'local-test-media').decode()
+            invalid=client.post('/api/driver/stops/o1/update',headers=headers,json={'status':'delivered','photo':'dGVzdA=='})
+            self.assertEqual(invalid.status_code,400)
+            self.assertEqual(self.store.get_order_by_id('o1')['status'],'allocated')
+            from PIL import Image
+            from io import BytesIO
+            image=BytesIO()
+            Image.new('RGB',(4,4)).save(image,format='PNG')
+            photo=base64.b64encode(image.getvalue()).decode()
             result=client.post('/api/driver/stops/o1/update',headers=headers,json={'status':'delivered','photo':photo,'signature':photo,'notes':'At reception'})
             self.assertEqual(result.status_code,200)
             saved=self.store.get_order_by_id('o1')

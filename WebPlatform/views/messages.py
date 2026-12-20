@@ -3,6 +3,7 @@ Messages view — admin inbox for driver ↔ admin conversations.
 Admin can view, reply, and also start a new conversation with any driver.
 """
 import streamlit as st
+from html import escape
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
@@ -21,7 +22,9 @@ def _fmt_time(ts_str):
         if ts_str_s.endswith('+00:00') or ts_str_s.endswith('Z'):
             dt = datetime.fromisoformat(ts_str_s.replace('Z', '+00:00'))
         else:
-            dt = datetime.fromisoformat(ts_str_s).replace(tzinfo=timezone.utc)
+            dt = datetime.fromisoformat(ts_str_s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=SYDNEY_TZ)
         sydney = dt.astimezone(SYDNEY_TZ)
         return sydney.strftime('%d/%m %H:%M')
     except Exception:
@@ -135,11 +138,14 @@ def render(dm):
             else:
                 st.caption(f"Driver ID: `{selected}` — No messages yet. Send the first one below!")
 
-            # Mark this driver's inbound messages as read
-            dm.mark_messages_read(selected)
-
-            # Get thread
-            thread = dm.get_messages_for_driver(selected)
+            limit_key = 'history_' + selected
+            limit = st.session_state.get(limit_key, 100)
+            thread = dm.get_messages_for_driver(selected, limit + 1)
+            if len(thread) > limit and st.button('Load earlier messages'):
+                st.session_state[limit_key] = limit + 100
+                st.rerun()
+            thread = thread[-limit:]
+            dm.mark_messages_read(selected, thread)
 
             # ── Chat bubbles ──────────────────────────────────────────────
             if thread:
@@ -160,12 +166,12 @@ def render(dm):
                         # Driver → Admin (left side)
                         chat_html += f"""
 <div style="display:flex; align-items:flex-end; gap:8px;">
-  <div style="background:rgba(255,255,255,0.07); border-radius:12px 12px 12px 2px;
+  <div style="background:#fff; border-radius:12px 12px 12px 2px;
               padding:10px 14px; max-width:70%;
-              border:1px solid rgba(255,255,255,0.08);">
-    <div style="font-size:0.7rem; font-weight:600; color:#667eea; margin-bottom:4px;">{d_name}</div>
-    <div style="font-size:0.875rem; color:rgba(255,255,255,0.9); white-space:pre-wrap;">{body_escaped}</div>
-    <div style="font-size:0.65rem; color:rgba(255,255,255,0.35); margin-top:5px;">{sent_at}</div>
+              border:1px solid #dbe3ed;">
+    <div style="font-size:0.7rem; font-weight:600; color:#805900; margin-bottom:4px;">{escape(str(d_name))}</div>
+    <div style="font-size:0.875rem; color:#17212f; white-space:pre-wrap;">{body_escaped}</div>
+    <div style="font-size:0.65rem; color:#52647a; margin-top:5px;">{sent_at}</div>
   </div>
   <div style="flex:1;"></div>
 </div>"""
@@ -174,11 +180,11 @@ def render(dm):
                         chat_html += f"""
 <div style="display:flex; align-items:flex-end; gap:8px; justify-content:flex-end;">
   <div style="flex:1;"></div>
-  <div style="background:linear-gradient(135deg,#667eea,#764ba2); border-radius:12px 12px 2px 12px;
+  <div style="background:#1c3049; border-radius:12px 12px 2px 12px;
               padding:10px 14px; max-width:70%;">
     <div style="font-size:0.7rem; font-weight:600; color:rgba(255,255,255,0.7); margin-bottom:4px;">You (Admin)</div>
     <div style="font-size:0.875rem; color:white; white-space:pre-wrap;">{body_escaped}</div>
-    <div style="font-size:0.65rem; color:rgba(255,255,255,0.5); margin-top:5px;">{sent_at}</div>
+    <div style="font-size:0.65rem; color:#cfdded; margin-top:5px;">{sent_at}</div>
   </div>
 </div>"""
 
@@ -186,7 +192,7 @@ def render(dm):
                 st.markdown(chat_html, unsafe_allow_html=True)
             else:
                 st.markdown("""
-<div style="text-align:center; padding:32px; color:rgba(255,255,255,0.35); font-size:0.875rem;">
+<div style="text-align:center; padding:32px; color:#52647a; font-size:0.875rem;">
   No messages yet — send the first message below.
 </div>
 """, unsafe_allow_html=True)

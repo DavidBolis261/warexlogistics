@@ -411,7 +411,7 @@ class LocalStore:
 
     def save_driver(self, driver_data):
         self.conn.execute('''
-            INSERT OR REPLACE INTO drivers
+            INSERT INTO drivers
             (driver_id, name, vehicle_type, plate, status, current_zone, phone,
              deliveries_today, success_rate, rating, active_orders, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -448,6 +448,8 @@ class LocalStore:
         self.conn.commit()
 
     def delete_driver(self, driver_id):
+        self.conn.execute("DELETE FROM driver_tokens WHERE driver_id=?", (driver_id,))
+        self.conn.execute("DELETE FROM driver_credentials WHERE driver_id=?", (driver_id,))
         self.conn.execute("DELETE FROM drivers WHERE driver_id=?", (driver_id,))
         self.conn.commit()
 
@@ -827,13 +829,13 @@ class LocalStore:
         row = self.conn.execute("SELECT last_insert_rowid() as id").fetchone()
         return row['id'] if row else None
 
-    def get_messages_for_driver(self, driver_id, limit=100):
+    def get_messages_for_driver(self, driver_id, limit=100, before=None):
         """Get all messages for a specific driver (conversation thread)."""
         rows = self.conn.execute(
-            "SELECT * FROM messages WHERE driver_id = ? ORDER BY sent_at ASC LIMIT ?",
-            (driver_id, limit),
+            "SELECT * FROM messages WHERE driver_id = ? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?",
+            (driver_id, before, before, limit),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     def get_unread_count(self, driver_id=None):
         """Count unread outbound messages (admin→driver) for a driver."""
@@ -848,13 +850,13 @@ class LocalStore:
             ).fetchone()
         return row['cnt'] if row else 0
 
-    def mark_messages_read(self, driver_id):
-        """Mark all outbound messages to a driver as read (driver has seen them)."""
-        self.conn.execute(
-            "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='outbound'",
-            (driver_id,),
-        )
-        self.conn.commit()
+    def mark_messages_read(self, driver_id, ids):
+        if ids:
+            self.conn.executemany(
+                "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='outbound' AND id=?",
+                [(driver_id, mid) for mid in ids],
+            )
+            self.conn.commit()
 
     def get_orders_for_driver(self, driver_id):
         return pd.read_sql_query("SELECT * FROM orders WHERE driver_id=? AND status NOT IN ('delivered','failed') ORDER BY created_at DESC", self.conn, params=(driver_id,))

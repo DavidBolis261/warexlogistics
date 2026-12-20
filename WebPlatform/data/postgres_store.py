@@ -14,7 +14,10 @@ _SYDNEY_TZ = ZoneInfo('Australia/Sydney')
 
 def _now():
     return datetime.now(_SYDNEY_TZ).replace(tzinfo=None)
-from sqlalchemy.pool import NullPool
+from threading import Lock
+
+_engines = {}
+_init_lock = Lock()
 import logging
 
 logger = logging.getLogger(__name__)
@@ -34,19 +37,24 @@ class PostgresStore:
         from sqlalchemy.engine import make_url
         self.database_url = make_url(self.database_url).set(drivername="postgresql+psycopg2")
 
-        # Create SQLAlchemy engine with connection timeouts for Railway
-        self.engine = create_engine(
-            self.database_url,
-            poolclass=NullPool,  # Railway recommendation — no pool, fresh connection each time
-            echo=False,
-            connect_args={
-                'connect_timeout': 10,         # 10s to establish connection
-                'options': '-c statement_timeout=30000',  # 30s max query time
-            },
-        )
-
-        # Create tables on first run
-        self._create_tables()
+        # Each service owns one bounded pool per process and database.
+        key = (os.getpid(), self.database_url)
+        with _init_lock:
+            if key in _engines:
+                self.engine = _engines[key]
+                return
+            self.engine = create_engine(
+                self.database_url, pool_size=5, max_overflow=5, pool_timeout=10,
+                pool_pre_ping=True, pool_recycle=900,
+                connect_args={'connect_timeout': 10, 'options': '-c statement_timeout=30000'},
+            )
+            try:
+                if os.getenv("WAREX_SCHEMA_MANAGED") != "1":
+                    self._create_tables()
+            except Exception:
+                self.engine.dispose()
+                raise
+            _engines[key] = self.engine
 
     def _create_tables(self):
         """Create all necessary tables if they don't exist."""
@@ -249,17 +257,14 @@ class PostgresStore:
             conn.commit()
 
         logger.info("✅ PostgreSQL tables created/verified")
-        # Run column migrations in isolated transactions (safe to re-run)
         self._migrate_columns()
 
     def _migrate_columns(self):
-        """Add new columns to existing tables.
-
-        Uses IF NOT EXISTS (Postgres 9.6+) to avoid DuplicateColumn errors
-        entirely.  Each migration still runs in its own autocommit connection
-        as an extra safety net — if one fails the rest still execute.
-        """
+        """Skip existing columns and fail visibly on a blocked migration."""
         migrations = [
+            ('zones','max_stops','INTEGER DEFAULT 15'),
+            ('zones','surcharge','NUMERIC(10,2) DEFAULT 0'),
+            ('zones','postcodes',"TEXT DEFAULT ''"),
             ('orders', 'country', 'TEXT'),
             ('orders', 'address2', 'TEXT'),
             ('orders', 'delivery_company', 'TEXT'),
@@ -285,67 +290,41 @@ class PostgresStore:
             ('admin_users', 'role',            "TEXT DEFAULT 'admin'"),
             ('admin_users', 'company_name',    'TEXT'),
         ]
-        for table, col, col_def in migrations:
-            try:
-                conn = self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-                try:
-                    # Short lock_timeout so a busy table fails fast instead of
-                    # blocking for the full statement_timeout per column.
-                    conn.execute(text("SET lock_timeout = '3s'"))
-                    conn.execute(text(
-                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}"
-                    ))
-                finally:
-                    conn.close()
-            except Exception:
-                pass  # Column exists, table locked, or other harmless issue
+        with self.engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            existing = set(conn.execute(text("""
+                SELECT table_name, column_name FROM information_schema.columns
+                WHERE table_schema=current_schema()
+            """)).tuples())
+            for table, col, col_def in migrations:
+                if (table, col) not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
 
-    # Delegate all methods to use SQL queries
     def get_orders(self):
         """Get all orders."""
-        return pd.read_sql("SELECT * FROM orders ORDER BY created_at DESC", self.engine)
+        from data.order_queries import orders
+        return orders(self.engine)[0]
 
-    def save_order(self, order_data, wms_response=None, pushed=False):
+    def save_order(self, order_data, wms_response=None, pushed=False, queue=False):
         """Save an order."""
-        # Ensure all required fields have defaults if not provided
-        if 'zone' not in order_data:
-            order_data['zone'] = ''
-        if 'driver_id' not in order_data:
-            order_data['driver_id'] = ''
-        if 'instructions' not in order_data:
-            order_data['instructions'] = ''
-        if 'weight' not in order_data:
-            order_data['weight'] = None
+        # Creation is insert-only. A duplicate reference must never reset a delivery.
+        columns = """order_id customer email phone address suburb postcode state parcels service_level
+            status zone driver_id instructions tracking_number order_date created_at updated_at weight
+            country address2 delivery_company pickup_address pickup_suburb pickup_state pickup_postcode
+            pickup_contact pickup_phone special_instructions""".split()
+        values = {key: order_data.get(key) for key in columns}
+        values['special_instructions'] = values['special_instructions'] or values['instructions']
+        with self.engine.begin() as db:
+            if values['driver_id'] and not db.scalar(text(
+                    'SELECT driver_id FROM drivers WHERE driver_id=:driver_id FOR KEY SHARE'), values):
+                from data.dispatch import DispatchConflict
+                raise DispatchConflict('Driver no longer exists. Refresh the driver list.')
+            db.execute(text(f"INSERT INTO orders ({','.join(columns)}) VALUES "
+                            f"({','.join(':' + key for key in columns)})"), values)
 
-        with self.engine.connect() as conn:
-            conn.execute(text("""
-                INSERT INTO orders (
-                    order_id, customer, email, phone, address, suburb, postcode, state,
-                    parcels, service_level, status, zone, driver_id, instructions,
-                    tracking_number, order_date, created_at, updated_at, weight
-                ) VALUES (
-                    :order_id, :customer, :email, :phone, :address, :suburb, :postcode, :state,
-                    :parcels, :service_level, :status, :zone, :driver_id, :instructions,
-                    :tracking_number, :order_date, :created_at, :updated_at, :weight
-                )
-                ON CONFLICT (order_id) DO UPDATE SET
-                    customer = EXCLUDED.customer,
-                    email = EXCLUDED.email,
-                    phone = EXCLUDED.phone,
-                    address = EXCLUDED.address,
-                    suburb = EXCLUDED.suburb,
-                    postcode = EXCLUDED.postcode,
-                    state = EXCLUDED.state,
-                    parcels = EXCLUDED.parcels,
-                    service_level = EXCLUDED.service_level,
-                    status = EXCLUDED.status,
-                    zone = EXCLUDED.zone,
-                    driver_id = EXCLUDED.driver_id,
-                    instructions = EXCLUDED.instructions,
-                    weight = EXCLUDED.weight,
-                    updated_at = CURRENT_TIMESTAMP
-            """), order_data)
-            conn.commit()
+            if queue:
+                from data.outbox import enqueue
+                enqueue(db, order_data['order_id'], 'confirmation')
 
     def update_order_status(self, order_id, status, driver_id=None):
         """Update order status."""
@@ -361,6 +340,23 @@ class PostgresStore:
                     WHERE order_id = :order_id
                 """), {'order_id': order_id, 'status': status})
             conn.commit()
+
+    def allocate_pending(self, order_ids, driver_id):
+        from data.dispatch import DispatchConflict
+        if not order_ids:
+            return
+        args = dict(ids=list(order_ids), driver=driver_id)
+        with self.engine.begin() as db:
+            if not db.scalar(text("SELECT driver_id FROM drivers WHERE driver_id=:driver FOR UPDATE"),args):
+                raise DispatchConflict('Driver unavailable. Refresh and try again.')
+            locked = db.execute(text("""SELECT order_id FROM orders WHERE order_id=ANY(:ids)
+                AND status='pending' AND (coalesce(driver_id,'')='' OR driver_id=:driver)
+                ORDER BY order_id FOR UPDATE"""),args).all()
+            if len(locked) != len(order_ids) or db.scalar(text("""SELECT EXISTS(SELECT FROM run_orders
+                JOIN runs r USING(run_id) WHERE order_id=ANY(:ids) AND r.status='active')"""),args):
+                raise DispatchConflict('Some orders are already assigned or closed. No changes saved.')
+            db.execute(text("""UPDATE orders SET driver_id=:driver,status='allocated',
+                updated_at=CURRENT_TIMESTAMP WHERE order_id=ANY(:ids)"""),args)
 
     def batch_update_order_status(self, order_ids, status, driver_id=None):
         """Update status for multiple orders in a single query."""
@@ -408,7 +404,7 @@ class PostgresStore:
     def get_order_by_tracking(self, tracking_number):
         """Get order by tracking number."""
         result = pd.read_sql(
-            "SELECT * FROM orders WHERE tracking_number = %(tracking)s",
+            "SELECT order_id, tracking_number,status,created_at,suburb,state,postcode,service_level,parcels FROM orders WHERE tracking_number = %(tracking)s",
             self.engine,
             params={'tracking': tracking_number}
         )
@@ -425,60 +421,21 @@ class PostgresStore:
     # Drivers
     def get_drivers(self):
         """Get all drivers with calculated statistics."""
-        drivers_df = pd.read_sql("SELECT * FROM drivers ORDER BY name", self.engine)
-
-        if drivers_df.empty:
-            return drivers_df
-
-        today = _now().strftime('%Y-%m-%d')
-
-        # Single aggregation query replaces N+1 per-driver queries
-        stats_df = pd.read_sql(
-            """
-            SELECT
-                driver_id,
-                SUM(CASE WHEN status IN ('allocated', 'in_transit') THEN 1 ELSE 0 END) AS active_orders,
-                SUM(CASE WHEN status = 'delivered' AND created_at::date = %(today)s::date THEN 1 ELSE 0 END) AS deliveries_today,
-                SUM(CASE WHEN status IN ('delivered', 'failed') THEN 1 ELSE 0 END) AS total_completed,
-                SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS total_delivered
-            FROM orders
-            WHERE driver_id IS NOT NULL
-            GROUP BY driver_id
-            """,
-            self.engine,
-            params={'today': today}
-        )
-
-        # Drop stale stat columns from the drivers table so the merge never
-        # produces _x / _y suffixes and the columns are always present.
-        stat_cols = ['active_orders', 'deliveries_today', 'total_completed', 'total_delivered']
-        drivers_df = drivers_df.drop(
-            columns=[c for c in stat_cols if c in drivers_df.columns],
-            errors='ignore',
-        )
-
-        if stats_df.empty:
-            drivers_df['active_orders'] = 0
-            drivers_df['deliveries_today'] = 0
-            return drivers_df
-
-        drivers_df = drivers_df.merge(stats_df, on='driver_id', how='left')
-
-        # Fill NaN for drivers that have no matching orders
-        drivers_df['active_orders'] = drivers_df['active_orders'].fillna(0).astype(int)
-        drivers_df['deliveries_today'] = drivers_df['deliveries_today'].fillna(0).astype(int)
-        drivers_df['total_completed'] = drivers_df['total_completed'].fillna(0)
-        drivers_df['total_delivered'] = drivers_df['total_delivered'].fillna(0)
-
-        # Vectorized success rate calculation
-        has_completed = drivers_df['total_completed'] > 0
-        drivers_df.loc[has_completed, 'success_rate'] = (
-            drivers_df.loc[has_completed, 'total_delivered'] /
-            drivers_df.loc[has_completed, 'total_completed']
-        )
-
-        drivers_df = drivers_df.drop(columns=['total_completed', 'total_delivered'])
-        return drivers_df
+        with self.engine.connect() as db:
+            result = db.execute(text("""
+                SELECT d.driver_id,d.name,d.vehicle_type,d.plate,d.status,d.current_zone,d.phone,
+                    d.rating,d.created_at,d.latitude,d.longitude,d.location_updated_at,d.pending_status,
+                    coalesce(s.active,0) AS active_orders,coalesce(s.today,0) AS deliveries_today,
+                    coalesce(s.rate,d.success_rate) AS success_rate
+                FROM drivers d LEFT JOIN (
+                    SELECT driver_id, count(*) FILTER(WHERE status IN ('allocated','in_transit')) AS active,
+                    count(*) FILTER(WHERE status='delivered' AND
+                        COALESCE(delivered_at,updated_at)::date=:today) AS today,
+                    avg((status='delivered')::int) FILTER(WHERE status IN ('delivered','failed'))::float AS rate
+                    FROM orders WHERE driver_id IS NOT NULL GROUP BY driver_id
+                ) s USING(driver_id) ORDER BY name
+            """), {'today':_now().date()})
+            return pd.DataFrame(result.fetchall(), columns=result.keys())
 
     def save_driver(self, driver_data):
         """Save a driver."""
@@ -491,13 +448,6 @@ class PostgresStore:
                     :driver_id, :name, :vehicle_type, :plate, :status, :current_zone, :phone,
                     :deliveries_today, :success_rate, :rating, :active_orders, CURRENT_TIMESTAMP
                 )
-                ON CONFLICT (driver_id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    vehicle_type = EXCLUDED.vehicle_type,
-                    plate = EXCLUDED.plate,
-                    status = EXCLUDED.status,
-                    current_zone = EXCLUDED.current_zone,
-                    phone = EXCLUDED.phone
             """), {
                 'driver_id': driver_data['driver_id'],
                 'name': driver_data['name'],
@@ -515,12 +465,20 @@ class PostgresStore:
 
     def update_driver(self, driver_id, driver_data):
         """Update driver."""
+        if not driver_data.keys() <= {'name','vehicle_type','plate','status','current_zone','phone'}:
+            raise ValueError('Unsupported driver change.')
         fields = {k: v for k, v in driver_data.items()}
         fields['driver_id'] = driver_id
 
         set_clause = ', '.join([f"{k} = :{k}" for k in driver_data.keys()])
 
         with self.engine.connect() as conn:
+            if 'phone' in fields:
+                old = conn.scalar(text('SELECT phone FROM drivers WHERE driver_id=:driver_id FOR UPDATE'),fields)
+                if old != fields['phone']:
+                    for table in ('driver_tokens','driver_credentials'):
+                        conn.execute(text(f'DELETE FROM {table} WHERE driver_id=:driver_id'),fields)
+                    set_clause += ', device_token=NULL'
             conn.execute(text(f"""
                 UPDATE drivers SET {set_clause} WHERE driver_id = :driver_id
             """), fields)
@@ -529,6 +487,12 @@ class PostgresStore:
     def delete_driver(self, driver_id):
         """Delete driver."""
         with self.engine.connect() as conn:
+            conn.execute(text("SELECT driver_id FROM drivers WHERE driver_id=:id FOR UPDATE"), {'id':driver_id})
+            if conn.scalar(text("""SELECT EXISTS(SELECT FROM orders WHERE driver_id=:id
+                AND status IN ('pending','allocated','in_transit'))"""), {'id':driver_id}):
+                raise ValueError("Reassign unfinished orders before deleting this driver.")
+            for table in ('driver_credentials', 'driver_tokens'):
+                conn.execute(text(f"DELETE FROM {table} WHERE driver_id=:driver"), {'driver': driver_id})
             conn.execute(text("DELETE FROM drivers WHERE driver_id = :driver_id"), {'driver_id': driver_id})
             conn.commit()
 
@@ -591,7 +555,8 @@ class PostgresStore:
                 SELECT driver_id, latitude, longitude, recorded_at
                 FROM driver_location_history
                 WHERE driver_id = %(driver_id)s
-                  AND (recorded_at AT TIME ZONE 'Australia/Sydney')::date = %(date)s
+                  AND recorded_at >= (%(date)s::date::timestamp AT TIME ZONE 'Australia/Sydney') AT TIME ZONE 'UTC'
+                  AND recorded_at < ((%(date)s::date+1)::timestamp AT TIME ZONE 'Australia/Sydney') AT TIME ZONE 'UTC'
                 ORDER BY recorded_at ASC
                 """,
                 self.engine,
@@ -635,7 +600,11 @@ class PostgresStore:
     # Runs
     def get_runs(self):
         """Get all runs."""
-        return pd.read_sql("SELECT * FROM runs ORDER BY created_at DESC", self.engine)
+        with self.engine.connect() as db:
+            rows = db.execute(text("""SELECT * FROM runs WHERE status='active'
+                UNION ALL (SELECT * FROM runs WHERE status<>'active' ORDER BY created_at DESC LIMIT 10)
+                ORDER BY created_at DESC"""))
+            return pd.DataFrame(rows.fetchall(), columns=rows.keys())
 
     def save_run(self, run_data):
         """Save a run."""
@@ -684,9 +653,9 @@ class PostgresStore:
         """Get orders for a run."""
         return pd.read_sql(
             """
-            SELECT o.* FROM orders o
+            SELECT ro.stop_sequence,o.order_id,o.customer,o.address,o.suburb,o.state,o.postcode,o.status,o.driver_id FROM orders o
             JOIN run_orders ro ON o.order_id = ro.order_id
-            WHERE ro.run_id = :run_id
+            WHERE ro.run_id = %(run_id)s
             ORDER BY ro.stop_sequence
             """,
             self.engine,
@@ -724,12 +693,9 @@ class PostgresStore:
     # Settings
     def get_setting(self, key, default=None):
         """Get a setting."""
-        result = pd.read_sql(
-            "SELECT value FROM settings WHERE key = %(key)s",
-            self.engine,
-            params={'key': key}
-        )
-        return result.iloc[0]['value'] if not result.empty else default
+        with self.engine.connect() as conn:
+            value = conn.scalar(text("SELECT value FROM settings WHERE key=:key"), {'key':key})
+            return default if value is None else value
 
     def set_setting(self, key, value):
         """Set a setting."""
@@ -766,18 +732,21 @@ class PostgresStore:
     # Zones
     def get_zones(self):
         """Get all zones."""
-        return pd.read_sql("SELECT * FROM zones ORDER BY zone_name", self.engine)
+        with self.engine.connect() as db:
+            result = db.execute(text("SELECT * FROM zones ORDER BY zone_name"))
+            return pd.DataFrame(result.fetchall(),columns=result.keys())
 
     def save_zone(self, zone_data):
-        """Save a zone."""
-        with self.engine.connect() as conn:
-            conn.execute(text("""
-                INSERT INTO zones (zone_name, suburbs, created_at)
-                VALUES (:zone_name, :suburbs, CURRENT_TIMESTAMP)
-                ON CONFLICT (zone_name) DO UPDATE SET
-                    suburbs = EXCLUDED.suburbs
-            """), zone_data)
-            conn.commit()
+        from data.order_queries import suburbs
+        import json
+        values = dict(max_stops=15, surcharge=0, postcodes='')
+        values.update(zone_data)
+        values['suburbs'] = json.dumps(suburbs(zone_data.get('suburbs')))
+        with self.engine.begin() as db:
+            db.execute(text("""INSERT INTO zones(zone_name,suburbs,postcodes,surcharge,max_stops)
+                VALUES (:zone_name,:suburbs,:postcodes,:surcharge,:max_stops)
+                ON CONFLICT(zone_name) DO UPDATE SET suburbs=excluded.suburbs,
+                postcodes=excluded.postcodes,surcharge=excluded.surcharge,max_stops=excluded.max_stops"""),values)
 
     def delete_zone(self, zone_name):
         """Delete a zone."""
@@ -818,20 +787,21 @@ class PostgresStore:
                    'role': role, 'company_name': company_name or ''})
             conn.commit()
 
+    def session_summary(self, token):
+        with self.engine.connect() as db:
+            return db.execute(text("""SELECT a.role,
+                coalesce((SELECT value FROM settings WHERE key='company_name'),'Warex Logistics') AS company,
+                CASE WHEN a.role='admin' THEN (SELECT count(*) FROM messages
+                    WHERE direction='inbound' AND NOT is_read) ELSE 0 END AS unread
+                FROM session_tokens s JOIN admin_users a USING(username)
+                WHERE s.token=:token AND s.expires_at>CURRENT_TIMESTAMP"""), {'token':token}).first()
+
     def get_role_for_token(self, token):
         """Return the role ('admin' or 'client') for a valid session token, or None."""
-        result = pd.read_sql(
-            """
-            SELECT a.role FROM session_tokens s
-            JOIN admin_users a ON a.username = s.username
-            WHERE s.token = %(token)s AND s.expires_at > CURRENT_TIMESTAMP
-            """,
-            self.engine,
-            params={'token': token}
-        )
-        if result.empty:
-            return None
-        return str(result.iloc[0]['role'] or 'admin')
+        with self.engine.connect() as conn:
+            return conn.scalar(text("""SELECT a.role FROM session_tokens s
+                JOIN admin_users a USING(username)
+                WHERE s.token=:token AND s.expires_at>CURRENT_TIMESTAMP"""), {'token':token})
 
     def admin_user_count(self):
         """Count admin users."""
@@ -882,7 +852,9 @@ class PostgresStore:
         """Return token data if valid and not expired, else None."""
         with self.engine.connect() as conn:
             result = conn.execute(text("""
-                SELECT driver_id, phone, expires_at FROM driver_tokens
+                SELECT t.driver_id,t.phone,t.expires_at FROM driver_tokens t
+                JOIN drivers d ON d.driver_id=t.driver_id AND d.phone=t.phone
+                JOIN driver_credentials c ON c.driver_id=t.driver_id
                 WHERE token = :token AND expires_at > CURRENT_TIMESTAMP
             """), {'token': token})
             row = result.fetchone()
@@ -1033,16 +1005,16 @@ class PostgresStore:
     def get_messages_for_driver(self, driver_id, limit=100):
         """Get all messages for a specific driver (conversation thread)."""
         result = pd.read_sql(
-            "SELECT * FROM messages WHERE driver_id = %(driver_id)s ORDER BY sent_at ASC LIMIT %(limit)s",
+            "SELECT * FROM messages WHERE driver_id = %(driver_id)s ORDER BY sent_at DESC, id DESC LIMIT %(limit)s",
             self.engine,
             params={'driver_id': driver_id, 'limit': limit},
         )
-        return result.to_dict('records')
+        return result.iloc[::-1].to_dict('records')
 
     def get_all_messages(self, limit=500):
         """Get all messages for the admin dashboard."""
         return pd.read_sql(
-            "SELECT * FROM messages ORDER BY sent_at ASC LIMIT %(limit)s",
+            "SELECT DISTINCT ON (driver_id) driver_id, driver_name FROM messages ORDER BY driver_id, sent_at DESC, id DESC",
             self.engine,
             params={'limit': limit},
         )
@@ -1061,14 +1033,14 @@ class PostgresStore:
                 """))
             return result.fetchone()[0]
 
-    def mark_messages_read(self, driver_id):
-        """Mark all inbound messages from a driver as read."""
-        with self.engine.connect() as conn:
-            conn.execute(text("""
-                UPDATE messages SET is_read=TRUE
-                WHERE driver_id=:driver_id AND direction='inbound'
-            """), {'driver_id': driver_id})
-            conn.commit()
+    def mark_messages_read(self, driver_id, ids):
+        if ids:
+            with self.engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE messages SET is_read=TRUE
+                    WHERE driver_id=:driver AND direction='inbound'
+                    AND NOT is_read AND id=ANY(:ids)
+                """), {'driver': driver_id, 'ids': ids})
 
     def get_driver_unread_counts(self):
         """Return {driver_id: unread_count} for all drivers with unread messages."""

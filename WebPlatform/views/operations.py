@@ -12,8 +12,8 @@ def tracking(dm):
     st.header('Driver tracking')
     st.caption('Current positions and recorded location history for your fleet.')
     drivers = dm.get_drivers()
-    current, history = st.tabs(['Live locations', 'Location history'])
-    with current:
+    tab = st.radio('Tracking view',['Live locations','Location history'],horizontal=True)
+    if tab == 'Live locations':
         if drivers.empty:
             st.info('No drivers yet. Add a driver in Drivers to begin tracking your fleet.')
         else:
@@ -25,37 +25,44 @@ def tracking(dm):
                 st.map(positions.rename(columns={'latitude':'lat','longitude':'lon'})[['lat','lon']])
             fields = [c for c in ['name','status','latitude','longitude','location_updated_at'] if c in drivers]
             st.dataframe(drivers[fields],use_container_width=True,hide_index=True)
-    with history:
+    else:
         if drivers.empty:
             st.info('Location history will be available here after a driver has sent location reports.')
         else:
-            chosen = st.selectbox('Driver', drivers['driver_id'].tolist(),format_func=lambda x: drivers.set_index('driver_id').loc[x,'name'])
+            names = drivers.set_index('driver_id').name.to_dict()
+            chosen = st.selectbox('Driver',list(names),format_func=lambda x:f'{names[x]} · {x}')
             from views.drivers import _render_location_history
             _render_location_history(drivers[drivers.driver_id == chosen].iloc[0].to_dict(), dm)
     if st.button('Refresh positions'):
-        st.cache_data.clear()
         st.rerun()
 
 
 def evidence(dm):
     st.header('Delivery evidence')
     st.caption('Find delivery photos, signatures and notes by order or tracking number.')
-    orders = dm.get_orders()
+    query = st.text_input('Search deliveries', placeholder='Tracking number, customer or address')
+    if hasattr(dm.store, 'engine') and dm.data_mode != 'demo':
+        from data.order_queries import orders as search_orders
+        orders, total = search_orders(dm.store.engine, search=query, size=100)
+        if total > 100:
+            st.caption(f'Showing the latest 100 of {total:,} matches. Search by tracking number to narrow results.')
+    else:
+        orders = dm.get_orders()
+        if query and not orders.empty:
+            orders = orders[orders.astype(str).agg(' '.join,axis=1).str.contains(query,case=False,regex=False)]
     if orders.empty:
-        st.info('No deliveries yet. Evidence uploaded by drivers will appear here with its order.')
+        st.info('No matching deliveries.' if query else 'Evidence will appear here after your first delivery.')
         return
-    query = st.text_input('Search deliveries',placeholder='Tracking number, customer or address')
-    if query:
-        mask = pd.Series(False,index=orders.index)
-        for col in ['order_id','tracking_number','customer','address']:
-            if col in orders:
-                mask |= orders[col].fillna('').astype(str).str.contains(query,case=False,regex=False)
-        orders = orders[mask]
-    if orders.empty:
-        st.info('No matching deliveries.')
+    names = orders.set_index('order_id').customer.to_dict()
+    chosen = st.selectbox('Order', list(names), index=None, format_func=lambda x: f"{x} · {names[x]}")
+    if not chosen:
         return
-    chosen = st.selectbox('Order',orders.order_id.tolist(),format_func=lambda x: f"{x} · {orders.set_index('order_id').loc[x,'customer']}")
-    order = orders[orders.order_id == chosen].iloc[0]
+    order = (orders[orders.order_id==chosen].iloc[0] if dm.data_mode=='demo'
+             else dm.store.get_order_by_id(chosen) or {})
+    render_evidence(order,chosen)
+
+
+def render_evidence(order,chosen):
     st.write('Status:',order.get('status','pending'))
     st.write('Delivered:',str(order.get('delivered_at') or 'Not recorded'))
     st.write('Driver notes:',str(order.get('delivery_notes') or 'No notes recorded'))
@@ -91,11 +98,12 @@ def partners(dm):
     if st.button('Suspend access' if approved else 'Approve account'):
         dm.access.approve(username,not approved)
         st.rerun()
-    orders = dm.get_orders()
+    ids = ([r['order_id'] for r in dm.access.execute('SELECT order_id FROM orders ORDER BY created_at DESC', read=True)]
+           if dm.data_mode!='demo' else dm.get_orders().order_id.tolist())
     assigned = dm.access.execute('SELECT order_id FROM partner_orders WHERE username=:username',{'username':username},True)
     st.caption('Currently assigned: '+(', '.join(r['order_id'] for r in assigned) or 'None'))
     with st.form('assign_partner_orders'):
-        selected = st.multiselect('Assign or transfer orders to this partner',orders.order_id.tolist() if not orders.empty else [])
+        selected = st.multiselect('Assign or transfer orders to this partner',ids)
         st.caption('Transferring an order removes access from its previous partner.')
         if st.form_submit_button('Assign selected orders'):
             dm.access.assign(username,selected)
@@ -121,8 +129,12 @@ def driver_access(dm):
     view=drivers[['driver_id','name','phone']].copy()
     view['Sign-in configured']=view.driver_id.isin(enabled)
     st.dataframe(view,hide_index=True,use_container_width=True)
+    names = drivers.set_index('driver_id').name.to_dict()
+    driver=st.selectbox('Driver',list(names),format_func=lambda x:f'{names[x]} · {x}')
+    if driver in enabled and st.checkbox('Confirm access removal',key='revoke_'+driver) and st.button('Disable sign-in and revoke sessions'):
+        dm.access.disable_driver_access(driver)
+        st.rerun()
     with st.form('driver_password'):
-        driver=st.selectbox('Driver',drivers.driver_id.tolist(),format_func=lambda x: drivers.set_index('driver_id').loc[x,'name'])
         password=st.text_input('New password (12+ characters)',type='password')
         confirm=st.text_input('Confirm password',type='password')
         if st.form_submit_button('Set driver password'):
@@ -140,13 +152,13 @@ def integrations(dm):
     st.header('Integrations')
     st.caption('Connection status and the remaining configuration for your platform.')
     from utils.email_service import is_email_configured
+    st.info('Starshipit carrier bookings use DriverAPI. The optional importer below is configured separately. Its status does not indicate carrier availability.')
     configs=[
-        ('Starshipit',bool(os.getenv('STARSHIPIT_API_KEY') and os.getenv('STARSHIPIT_SUBSCRIPTION_KEY')),'Order imports and delivery updates. Open Starshipit in the sidebar.','STARSHIPIT_API_KEY, STARSHIPIT_SUBSCRIPTION_KEY'),
+        ('Starshipit order importer',bool(os.getenv('STARSHIPIT_API_KEY') and os.getenv('STARSHIPIT_SUBSCRIPTION_KEY')),'Order imports and delivery updates. Open Starshipit in the sidebar.','STARSHIPIT_API_KEY, STARSHIPIT_SUBSCRIPTION_KEY'),
         ('Transactional email',is_email_configured(dm),'Order confirmations and delivery updates.','RESEND_API_KEY, EMAIL_FROM_ADDRESS'),
         ('Address autocomplete',bool(os.getenv('GOOGLE_PLACES_API_KEY')),'Pickup and delivery address suggestions. Manual entry is always available.','GOOGLE_PLACES_API_KEY'),
         ('Thomax WMS',wms_config.is_configured,'Warehouse orders, receipts, inventory and stock operations.','Configure credentials in Settings → WMS Integration'),
         ('Driver portal',bool(os.getenv('DRIVER_API_URL')),'Phone-and-password sign-in, assigned deliveries and delivery evidence.','DRIVER_API_URL'),
-        ('External order API',bool(os.getenv('EXTERNAL_API_KEY')),'Authenticated order integration on DriverAPI. Configure this variable on DriverAPI.','EXTERNAL_API_KEY on DriverAPI'),
         ('Apple push notifications',bool(os.getenv('APNS_KEY_ID') and os.getenv('APNS_TEAM_ID') and os.getenv('APNS_PRIVATE_KEY')),'Notifications to registered iOS devices. Requires the rebuilt iOS app.','APNS_KEY_ID, APNS_TEAM_ID, APNS_BUNDLE_ID, APNS_PRIVATE_KEY, APNS_SANDBOX'),
     ]
     for title,configured,description,variables in configs:
@@ -156,5 +168,12 @@ def integrations(dm):
             st.caption(description)
             if not configured:
                 st.code(variables,language=None)
+    if hasattr(dm.store,'engine') and os.getenv('WAREX_EMAIL_QUEUE') == '1':
+        st.subheader('Delivery email queue')
+        counts = dm.access.execute('SELECT state,count(*) AS count FROM customer_email_jobs GROUP BY state',read=True)
+        if counts:
+            st.dataframe(counts,hide_index=True,use_container_width=True)
+        else:
+            st.caption('No queued jobs.')
     st.caption('API-side settings must also be checked on the DriverAPI service; this screen reads Dashboard configuration only.')
     st.info('A configured integration is not necessarily verified. Credentials and provider permissions are checked when the integration is used.')

@@ -55,6 +55,20 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.dm.authenticate('owner','another password')['role'],'admin')
         self.assertFalse(reset_password(self.dm, code,'third password'))
 
+    def test_session_is_never_granted_by_url(self):
+        app=AppTest.from_file('WebPlatform/app.py',default_timeout=15)
+        app.query_params.update({'portal':'partner','token':self.old})
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertFalse(app.session_state['authenticated'])
+        self.assertNotIn('token',app.query_params)
+        next(x for x in app.text_input if x.label=='Username').set_value('owner')
+        next(x for x in app.text_input if x.label=='Password').set_value('original pass')
+        next(x for x in app.button if x.label=='Sign In').click().run()
+        self.assertFalse(app.exception)
+        self.assertTrue(app.session_state['authenticated'])
+        self.assertNotIn('token',app.query_params)
+
     def test_expiry_and_ambiguous_account(self):
         self.assertTrue(request_code(self.dm))
         self.dm.access.execute('UPDATE admin_recovery SET expires=0')

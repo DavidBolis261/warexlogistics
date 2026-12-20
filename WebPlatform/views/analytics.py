@@ -2,7 +2,8 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
 
-from config.constants import ZONE_MAPPING, SUBURB_TO_ZONE
+from zoneinfo import ZoneInfo
+from data.order_queries import planning_zone, zone_lookup
 
 
 def render(orders_df, drivers_df, data_manager):
@@ -14,26 +15,26 @@ def render(orders_df, drivers_df, data_manager):
         st.markdown("<br>", unsafe_allow_html=True)
         quick = st.selectbox(
             "Quick select",
-            ["Custom", "Last 7 days", "Last 30 days", "This month", "Last quarter"],
+            ["Custom", "Last 7 days", "Last 30 days", "This month", "Last 90 days"],
             index=1,
         )
 
     # Compute default start/end from quick select
-    today = datetime.now().date()
+    today = datetime.now(ZoneInfo('Australia/Sydney')).date()
     if quick == "Last 7 days":
-        default_start = today - timedelta(days=7)
+        default_start = today - timedelta(days=6)
         default_end = today
     elif quick == "Last 30 days":
-        default_start = today - timedelta(days=30)
+        default_start = today - timedelta(days=29)
         default_end = today
     elif quick == "This month":
         default_start = today.replace(day=1)
         default_end = today
-    elif quick == "Last quarter":
-        default_start = today - timedelta(days=90)
+    elif quick == "Last 90 days":
+        default_start = today - timedelta(days=89)
         default_end = today
     else:
-        default_start = today - timedelta(days=30)
+        default_start = today - timedelta(days=29)
         default_end = today
 
     with col1:
@@ -42,27 +43,31 @@ def render(orders_df, drivers_df, data_manager):
         end_date = st.date_input("To", default_end)
 
     # ── Filter orders by date range ──────────────────────────
-    filtered_df = orders_df.copy() if not orders_df.empty else pd.DataFrame()
-
-    if not filtered_df.empty and 'created_at' in filtered_df.columns:
-        filtered_df['_date'] = pd.to_datetime(filtered_df['created_at'], errors='coerce').dt.date
-        filtered_df = filtered_df[
-            (filtered_df['_date'] >= start_date) &
-            (filtered_df['_date'] <= end_date)
-        ]
-    elif not filtered_df.empty and 'order_date' in filtered_df.columns:
-        filtered_df['_date'] = pd.to_datetime(filtered_df['order_date'], errors='coerce').dt.date
-        filtered_df = filtered_df[
-            (filtered_df['_date'] >= start_date) &
-            (filtered_df['_date'] <= end_date)
-        ]
+    if end_date < start_date:
+        st.warning("Choose an end date on or after the start date.")
+        return
+    if orders_df is None:
+        from sqlalchemy import text
+        with data_manager.store.engine.connect() as db:
+            result = db.execute(text("""SELECT created_at::date AS _date,status,service_level,
+                lower(trim(suburb)) AS suburb,zone,count(*) AS qty FROM orders
+                WHERE created_at>=:start AND created_at<:end
+                GROUP BY 1,2,3,4,5"""), dict(start=start_date,end=end_date+timedelta(days=1)))
+            filtered_df = pd.DataFrame(result.fetchall(), columns=result.keys())
+    else:
+        filtered_df = orders_df.copy()
+        if not filtered_df.empty:
+            column = 'created_at' if 'created_at' in filtered_df else 'order_date'
+            filtered_df['_date'] = pd.to_datetime(filtered_df[column], errors='coerce').dt.date
+            filtered_df = filtered_df[filtered_df['_date'].between(start_date, end_date)].copy()
+            filtered_df['qty'] = 1
 
     # ── Key performance metrics ──────────────────────────────
     if not filtered_df.empty and 'status' in filtered_df.columns:
-        total_orders = len(filtered_df)
-        total_delivered = len(filtered_df[filtered_df['status'] == 'delivered'])
-        total_pending = len(filtered_df[filtered_df['status'] == 'pending'])
-        failed_count = len(filtered_df[filtered_df['status'] == 'failed'])
+        total_orders = int(filtered_df.qty.sum())
+        total_delivered = int(filtered_df.loc[filtered_df.status=='delivered','qty'].sum())
+        total_pending = int(filtered_df.loc[filtered_df.status=='pending','qty'].sum())
+        failed_count = int(filtered_df.loc[filtered_df.status=='failed','qty'].sum())
         success_rate = round(total_delivered / total_orders * 100, 1) if total_orders > 0 else 0
     else:
         total_orders = total_delivered = total_pending = failed_count = 0
@@ -123,7 +128,7 @@ def render(orders_df, drivers_df, data_manager):
             daily = (
                 filtered_df
                 .groupby('_date')
-                .size()
+                ['qty'].sum()
                 .reset_index(name='Orders')
             )
             daily.columns = ['Date', 'Orders']
@@ -137,11 +142,13 @@ def render(orders_df, drivers_df, data_manager):
         st.markdown("### Orders by Zone")
 
         if not filtered_df.empty and 'suburb' in filtered_df.columns:
-            filtered_df['_zone'] = filtered_df['suburb'].map(SUBURB_TO_ZONE).fillna('Other')
+            lookup = zone_lookup(data_manager.get_zones())
+            filtered_df['_zone'] = [planning_zone(row.get('zone'),row.get('suburb'),lookup)
+                                    for row in filtered_df.to_dict('records')]
             zone_counts = (
                 filtered_df
                 .groupby('_zone')
-                .size()
+                ['qty'].sum()
                 .reset_index(name='Orders')
             )
             zone_counts.columns = ['Zone', 'Orders']
@@ -158,7 +165,7 @@ def render(orders_df, drivers_df, data_manager):
         st.markdown("### Service Level Distribution")
 
         if not filtered_df.empty and 'service_level' in filtered_df.columns:
-            service_counts = filtered_df['service_level'].value_counts()
+            service_counts = filtered_df.groupby('service_level').qty.sum().sort_values(ascending=False)
             service_data = pd.DataFrame({
                 'Service': service_counts.index.str.capitalize(),
                 'Count': service_counts.values
@@ -171,7 +178,7 @@ def render(orders_df, drivers_df, data_manager):
         st.markdown("### Order Status Breakdown")
 
         if not filtered_df.empty and 'status' in filtered_df.columns:
-            status_counts = filtered_df['status'].value_counts()
+            status_counts = filtered_df.groupby('status').qty.sum().sort_values(ascending=False)
             status_data = pd.DataFrame({
                 'Status': status_counts.index.str.replace('_', ' ').str.capitalize(),
                 'Count': status_counts.values
@@ -225,11 +232,7 @@ def render(orders_df, drivers_df, data_manager):
     # ── API Log ──────────────────────────────────────────────
     st.markdown("<br>", unsafe_allow_html=True)
 
-    @st.cache_data(ttl=60, show_spinner=False)
-    def _get_api_log(_dm_id):
-        return data_manager.get_api_log()
-
-    api_log = _get_api_log(id(data_manager))
+    api_log = data_manager.get_api_log()
     if not api_log.empty:
         st.markdown("### API Operation Log")
-        st.dataframe(api_log.tail(20), use_container_width=True, hide_index=True)
+        st.dataframe(api_log.head(20).filter(items=['timestamp','operation','success','status_code']), use_container_width=True, hide_index=True)

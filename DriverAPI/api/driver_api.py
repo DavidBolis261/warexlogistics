@@ -10,6 +10,27 @@ import os
 from datetime import datetime, timedelta, timezone
 import logging
 import pandas as pd
+import base64
+import io
+from PIL import Image
+from data.dispatch import DispatchConflict
+
+
+def validated_image(value):
+    if not isinstance(value, str) or len(value) > 5600000:
+        raise ValueError
+    encoded = value.split(',', 1)[-1] if value.startswith('data:image/') else value
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError
+    with Image.open(io.BytesIO(raw), formats=['PNG','JPEG']) as photo:
+        if photo.width * photo.height > 16000000 or getattr(photo, 'n_frames', 1) != 1:
+            raise ValueError
+        photo.verify()
+    with Image.open(io.BytesIO(raw)) as photo:
+        photo.load()
+    return encoded
+
 
 
 def _now():
@@ -24,42 +45,11 @@ def create_driver_api(app: Flask, data_manager):
 
     # ── Token helpers ─────────────────────────────────────────────────────────
 
-    def _save_token(token, driver_id, phone, expires_at: datetime):
-        """Persist a driver token. Works with both Postgres and SQLite stores."""
-        store = data_manager.store
-        if hasattr(store, 'save_driver_token'):
-            store.save_driver_token(token, driver_id, phone, expires_at.isoformat())
-        # Legacy fallback: keep an in-memory copy for the lifetime of this process
-        _mem_tokens[token] = {
-            'driver_id': driver_id,
-            'phone': phone,
-            'expires': expires_at.isoformat(),
-        }
-
     def _get_token(token):
-        """Look up a token — DB first, then in-memory cache."""
-        store = data_manager.store
-        if hasattr(store, 'get_driver_token'):
-            row = store.get_driver_token(token)
-            if not row:
-                _mem_tokens.pop(token, None)
-                return None
-            if row:
-                # Refresh memory cache
-                _mem_tokens[token] = row
-                return row
-        # Fallback to in-memory (dev/legacy)
-        return _mem_tokens.get(token)
+        return data_manager.store.get_driver_token(token)
 
     def _delete_token(token):
-        store = data_manager.store
-        if hasattr(store, 'delete_driver_token'):
-            store.delete_driver_token(token)
-        _mem_tokens.pop(token, None)
-
-    # In-memory cache — used as a fast-path and fallback when store doesn't
-    # have driver_token methods (e.g. old schema).
-    _mem_tokens = {}
+        data_manager.store.delete_driver_token(token)
 
     # ── Auth decorator ────────────────────────────────────────────────────────
 
@@ -114,32 +104,19 @@ def create_driver_api(app: Flask, data_manager):
             return jsonify({'error': 'A JSON object is required'}), 400
         phone = str(data.get('phone') or '').strip()
 
-        if not phone:
+        if not phone or len(phone)>64 or len(str(data.get('password','')))>256:
             return jsonify({'error': 'Phone number is required'}), 400
 
-        # Get all drivers
-        drivers_df = data_manager.get_drivers()
-
-        if drivers_df.empty:
+        matches = data_manager.access.execute(
+            'SELECT * FROM drivers WHERE phone=:phone LIMIT 2', {'phone':phone}, True)
+        if len(matches) != 1:
             return jsonify({'error': 'Invalid phone number or password'}), 401
-
-        # Find driver by phone number
-        driver_match = drivers_df[drivers_df['phone'] == phone]
-
-        if driver_match.empty:
-            return jsonify({'error': 'Invalid phone number or password'}), 401
-
-        if len(driver_match) != 1:
-            return jsonify({'error': 'Invalid phone number or password'}), 401
-        driver = driver_match.iloc[0].to_dict()
-        if not data_manager.access.verify_driver(driver['driver_id'], str(data.get('password', ''))):
-            return jsonify({'error': 'Invalid credentials or temporarily locked. Contact dispatch.'}), 401
-
-        # Generate auth token (valid for 30 days)
+        driver = matches[0]
         token = secrets.token_urlsafe(32)
         expires = _now() + timedelta(days=30)
-
-        _save_token(token, driver['driver_id'], driver['phone'], expires)
+        issue = dict(token=token,phone=phone,expires=expires.isoformat())
+        if not data_manager.access.verify_driver(driver['driver_id'], str(data.get('password', '')),issue=issue):
+            return jsonify({'error': 'Invalid phone number or password'}), 401
 
         # Purge stale tokens periodically (on every login)
         try:
@@ -177,7 +154,6 @@ def create_driver_api(app: Flask, data_manager):
         """Get delivery run for the authenticated driver."""
         driver_id = request.driver_id
 
-        data_manager.access.sync_run_progress()
         runs = []
         for row in data_manager.access.driver_runs(driver_id):
             runs.append({
@@ -186,11 +162,11 @@ def create_driver_api(app: Flask, data_manager):
                 'totalStops':int(row['actual_stops']), 'completedStops':int(row['delivered']),
                 'estimatedDuration':int(row['actual_stops'])*600, 'totalDistance':0,
             })
-        unplanned = data_manager.access.driver_run_orders(driver_id, 'unplanned')
-        if not unplanned.empty:
+        unplanned = data_manager.access.unplanned_count(driver_id)
+        if unplanned:
             runs.insert(0, {'id':'unplanned','runNumber':'Unplanned deliveries','zone':'Assigned directly',
-                'date':_now().isoformat(),'status':'Active','totalStops':len(unplanned),
-                'completedStops':0,'estimatedDuration':len(unplanned)*600,'totalDistance':0})
+                'date':_now().isoformat(),'status':'Active','totalStops':unplanned,
+                'completedStops':0,'estimatedDuration':unplanned*600,'totalDistance':0})
         requested_status = request.args.get('status','').lower()
         if requested_status:
             runs = [run for run in runs if run['status'].lower() == requested_status]
@@ -229,7 +205,7 @@ def create_driver_api(app: Flask, data_manager):
                         'email': row.get('email') or '',
                     },
                     'address': {
-                        'street': row.get('address') or '',
+                        'street': ' '.join(filter(None, [row.get('address'),row.get('address2')])),
                         'suburb': row.get('suburb') or '',
                         'postcode': row.get('postcode') or '',
                         'state': row.get('state') or 'NSW',
@@ -262,11 +238,14 @@ def create_driver_api(app: Flask, data_manager):
 
         At least one of status or media must be present.
         """
-        order = data_manager.store.get_order_by_id(stop_id)
-        if order is None or str(order.get('driver_id', '')) != str(request.driver_id):
-            return jsonify({'error': 'Stop not found'}), 404
+        matches = data_manager.access.execute(
+            'SELECT status FROM orders WHERE order_id=:id AND driver_id=:driver',
+            {'id':stop_id,'driver':request.driver_id},True)
+        if not matches:
+            return jsonify({'error':'Stop not found'}),404
+        order = matches[0]
         raw_data = request.get_json(force=True, silent=True)
-        if raw_data is None:
+        if not isinstance(raw_data, dict):
             # JSON parsing failed — log details for debugging
             content_len = request.content_length or 0
             content_type = request.content_type or 'unknown'
@@ -288,6 +267,11 @@ def create_driver_api(app: Flask, data_manager):
         photo_b64 = data.get('photo')
         signature_b64 = data.get('signature')
 
+        if any(value is not None and not isinstance(value, str)
+               for value in (new_status, failure_reason, notes, photo_b64, signature_b64)):
+            return jsonify({'error': 'Invalid delivery fields'}), 400
+        if len(notes or '') > 4000 or len(failure_reason or '') > 500:
+            return jsonify({'error': 'Delivery notes too long'}), 400
         has_status = bool(new_status)
         has_media = bool(photo_b64 or signature_b64)
 
@@ -311,18 +295,29 @@ def create_driver_api(app: Flask, data_manager):
             if new_status not in status_map:
                 return jsonify({'error': 'Invalid delivery status'}), 400
             backend_status = status_map[new_status]
-            update_fields['status'] = backend_status
+            current = order['status']
+            if current in ('delivered','failed') and backend_status != current or (
+                    current == 'in_transit' and backend_status == 'allocated'):
+                return jsonify({'error': 'Delivery status has changed. Contact dispatch.'}), 409
+            if backend_status == 'failed' and failure_reason:
+                notes = f"Failure: {failure_reason}\n{notes or ''}".strip()
+            if current != backend_status:
+                update_fields['status'] = backend_status
             if notes:
                 update_fields['delivery_notes'] = notes
             # Record delivery timestamp when marking as delivered (Sydney local time)
-            if backend_status == 'delivered':
-                update_fields['delivered_at'] = _now().isoformat()
+            if backend_status == 'delivered' and current != backend_status:
+                from zoneinfo import ZoneInfo
+                update_fields['delivered_at'] = _now().astimezone(ZoneInfo('Australia/Sydney')).replace(tzinfo=None).isoformat()
 
         if has_media:
-            if photo_b64:
-                update_fields['proof_photo'] = photo_b64
-            if signature_b64:
-                update_fields['proof_signature'] = signature_b64
+            try:
+                if photo_b64:
+                    update_fields['proof_photo'] = validated_image(photo_b64)
+                if signature_b64:
+                    update_fields['proof_signature'] = validated_image(signature_b64)
+            except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
+                return jsonify({'error': 'Use valid JPEG or PNG images up to 4 MB each.'}), 400
 
         # For 'delivered' skip the auto-email here — the iOS app calls /notify
         # separately after uploading the proof photo so the photo appears in the
@@ -332,10 +327,14 @@ def create_driver_api(app: Flask, data_manager):
         skip_email = (backend_status_value == 'delivered')
 
         try:
-            data_manager.update_order(stop_id, skip_email=skip_email, **update_fields)
+            if update_fields:
+                data_manager.update_order(stop_id, skip_email=skip_email, expected_driver=request.driver_id,
+                                          expected_status=order['status'], **update_fields)
+        except DispatchConflict:
+            return jsonify({'error':'Refresh this delivery before retrying.'}), 409
         except Exception as exc:
-            logger.error(f"update_stop_status error for {stop_id}: {exc}", exc_info=True)
-            return jsonify({'error': 'Failed to update stop', 'detail': str(exc)}), 500
+            logger.error('Stop update failed: %s',type(exc).__name__)
+            return jsonify({'error': 'Failed to update stop'}), 500
 
         logger.info(
             f"[stop] {stop_id} updated — status={new_status or '(none)'} "
@@ -355,24 +354,24 @@ def create_driver_api(app: Flask, data_manager):
         """Get the authenticated driver's profile information."""
         driver_id = request.driver_id
 
-        drivers_df = data_manager.get_drivers()
-        driver_match = drivers_df[drivers_df['driver_id'] == driver_id]
-
-        if driver_match.empty:
-            return jsonify({'error': 'Driver not found'}), 404
-
-        driver = driver_match.iloc[0].to_dict()
-
-        driver_orders = data_manager.store.get_all_orders_for_driver(driver_id)
-
-        today = _now().date()
-        date_column = 'delivered_at' if 'delivered_at' in driver_orders else 'order_date'
-        deliveries_today = 0
-        if not driver_orders.empty:
-            dates = pd.to_datetime(driver_orders[date_column], errors='coerce', utc=True).dt.date
-            deliveries_today = int(((driver_orders['status']=='delivered') & (dates==today)).sum())
-
-        total_delivered = len(driver_orders[driver_orders['status'] == 'delivered']) if not driver_orders.empty else 0
+        matches = data_manager.access.execute(
+            'SELECT * FROM drivers WHERE driver_id=:id', {'id': driver_id}, True)
+        if not matches:
+            return jsonify({'error':'Driver not found'}), 404
+        driver = matches[0]
+        from zoneinfo import ZoneInfo
+        today = _now().astimezone(ZoneInfo("Australia/Sydney")).date().isoformat()
+        stats = data_manager.access.execute("""SELECT
+            COUNT(CASE WHEN status='delivered' THEN 1 END) AS delivered,
+            COUNT(CASE WHEN status='failed' THEN 1 END) AS failed,
+            COUNT(CASE WHEN status IN ('allocated','in_transit') THEN 1 END) AS active,
+            COUNT(CASE WHEN status='delivered' AND substr(CAST(COALESCE(delivered_at,updated_at) AS TEXT),1,10)=:day THEN 1 END) AS today
+            FROM orders WHERE driver_id=:id""", {'day':today,'id':driver_id}, True)[0]
+        total_delivered = stats['delivered']
+        deliveries_today = stats['today']
+        driver['active_orders'] = stats['active']
+        if total_delivered + stats['failed']:
+            driver['success_rate'] = total_delivered / (total_delivered + stats['failed'])
 
         return jsonify({
             'driver': {
@@ -406,13 +405,18 @@ def create_driver_api(app: Flask, data_manager):
 
         Request body: { "status": "delivered" }  (optional — defaults to 'delivered')
         """
-        order = data_manager.store.get_order_by_id(stop_id)
-        if order is None or str(order.get('driver_id', '')) != str(request.driver_id):
+        rows = data_manager.access.execute(
+            'SELECT * FROM orders WHERE order_id=:id AND driver_id=:driver',
+            {'id':stop_id,'driver':request.driver_id},True)
+        order = rows[0] if rows else None
+        if order is None:
             return jsonify({'error': 'Stop not found'}), 404
         from utils.email_service import send_status_update, is_email_configured
 
         data = request.get_json() or {}
-        new_status = data.get('status', 'delivered')
+        new_status = data.get('status', 'delivered') if isinstance(data, dict) else None
+        if new_status != 'delivered' or order['status'] != new_status:
+            return jsonify({'error':'Only confirmed deliveries can be notified.'}), 409
 
         if not is_email_configured(data_manager):
             logger.warning(f"[email/notify] email not configured for stop {stop_id}")
@@ -422,33 +426,33 @@ def create_driver_api(app: Flask, data_manager):
             }), 200  # 200 so iOS doesn't show an error toast
 
         try:
-            order = data_manager.store.get_order_by_id(stop_id)
-            if not order:
-                logger.warning(f"[email/notify] order {stop_id} not found")
-                return jsonify({'success': False, 'error': 'Order not found'}), 404
-
             order_dict = dict(order)
             to_email = order_dict.get('email', '')
             if not to_email:
                 logger.warning(f"[email/notify] no customer email for order {stop_id}")
                 return jsonify({'success': False, 'error': 'No customer email'}), 200
 
-            logger.info(f"[email/notify] sending '{new_status}' email to {to_email} for order {stop_id}")
+            from data.outbox import enabled, enqueue
+            if enabled(data_manager.store):
+                with data_manager.store.engine.begin() as db:
+                    enqueue(db, stop_id, 'delivered')
+                return jsonify({'success': True, 'queued': True}), 200
+            logger.info(f"[email/notify] sending '{new_status}' email for order {stop_id}")
             # Include the proof photo (if already uploaded) so it appears inline
             # in the delivery confirmation email.
             proof_photo = order_dict.get('proof_photo') or order_dict.get('photo')
             result = send_status_update(data_manager, order_dict, new_status, proof_photo=proof_photo)
 
             if result.get('success'):
-                logger.info(f"[email/notify] ✅ sent to {to_email}")
+                logger.info(f"[email/notify] sent for order {stop_id}")
                 return jsonify({'success': True}), 200
             else:
                 logger.warning(f"[email/notify] ❌ failed: {result.get('error')}")
-                return jsonify({'success': False, 'error': result.get('error')}), 200
+                return jsonify({'success': False, 'error': 'Notification failed'}), 200
 
         except Exception as exc:
             logger.error(f"[email/notify] exception for {stop_id}: {exc}", exc_info=True)
-            return jsonify({'success': False, 'error': str(exc)}), 500
+            return jsonify({'success': False, 'error': 'Request failed'}), 500
 
     # ── Driver location ────────────────────────────────────────────────────────
 
@@ -466,7 +470,9 @@ def create_driver_api(app: Flask, data_manager):
         }
         """
         driver_id = request.driver_id
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error':'A JSON object is required'}),400
 
         latitude = data.get('latitude')
         longitude = data.get('longitude')
@@ -474,6 +480,17 @@ def create_driver_api(app: Flask, data_manager):
 
         if latitude is None or longitude is None:
             return jsonify({'error': 'Latitude and longitude are required'}), 400
+
+        try:
+            latitude, longitude = float(latitude), float(longitude)
+            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                raise ValueError
+            instant = datetime.fromisoformat(timestamp.replace('Z','+00:00')) if timestamp else _now()
+            if instant.tzinfo:
+                instant = instant.astimezone(timezone.utc).replace(tzinfo=None)
+            timestamp = instant.isoformat()
+        except (AttributeError, TypeError, OverflowError, ValueError):
+            return jsonify({'error':'Invalid coordinates or timestamp'}),400
 
         data_manager.update_driver_location(
             driver_id=driver_id,
@@ -511,9 +528,9 @@ def create_driver_api(app: Flask, data_manager):
             data_manager.store.save_driver_device_token(driver_id, token)
         except Exception as exc:
             logger.warning(f"[device-token] Failed to save for {driver_id}: {exc}")
-            return jsonify({'success': False, 'error': str(exc)}), 500
+            return jsonify({'success': False, 'error': 'Request failed'}), 500
 
-        logger.info(f"[device-token] Saved token ...{token[-6:]} for driver {driver_id}")
+        logger.info('Device registration updated')
         return jsonify({'success': True}), 200
 
     # ── Messages ──────────────────────────────────────────────────────────────
@@ -525,14 +542,17 @@ def create_driver_api(app: Flask, data_manager):
         driver_id = request.driver_id
         store = data_manager.store
         try:
-            messages = store.get_messages_for_driver(driver_id, limit=200)
+            before = request.args.get('before', type=int)
+            if 'before' in request.args and (not before or before<1 or before>2147483647):
+                return jsonify({'error':'Invalid message cursor'}),400
+            messages = store.get_messages_for_driver(driver_id, limit=200, before=before)
         except Exception as exc:
             logger.error(f"[messages] get failed for {driver_id}: {exc}", exc_info=True)
             return jsonify({'error': 'Failed to load messages'}), 500
 
         # Mark outbound messages as read (driver has fetched them)
         try:
-            store.mark_messages_read(driver_id)
+            store.mark_messages_read(driver_id, [int(m['id']) for m in messages if m['direction']=='outbound' and not m['is_read']])
         except Exception:
             pass
 
@@ -555,21 +575,19 @@ def create_driver_api(app: Flask, data_manager):
         """Send a message from the driver to admin (direction = 'inbound')."""
         driver_id = request.driver_id
         data = request.get_json(force=True, silent=True) or {}
-        body = (data.get('body') or '').strip()
+        if not isinstance(data,dict) or not isinstance(data.get('body'),str) or len(data['body'])>4000:
+            return jsonify({'error':'Send a text message up to 4000 characters.'}),400
+        body = data['body'].strip()
 
         if not body:
             return jsonify({'error': 'Message body is required'}), 400
 
         # Get driver name for display in dashboard
         store = data_manager.store
-        driver_name = request.driver_phone  # fallback
-        try:
-            drivers_df = data_manager.get_drivers()
-            match = drivers_df[drivers_df['driver_id'] == driver_id]
-            if not match.empty:
-                driver_name = match.iloc[0].get('name', driver_name)
-        except Exception:
-            pass
+        names = data_manager.access.execute('SELECT name FROM drivers WHERE driver_id=:id',{'id':driver_id}, True)
+        if not names:
+            return jsonify({'error':'Driver unavailable'}),404
+        driver_name = names[0]['name']
 
         try:
             msg_id = store.save_message(
@@ -599,7 +617,7 @@ def create_driver_api(app: Flask, data_manager):
             data_manager.driver_go_online(driver_id)
         except Exception as exc:
             logger.error(f"[go-online] error for {driver_id}: {exc}", exc_info=True)
-            return jsonify({'error': 'Failed to update status', 'detail': str(exc)}), 500
+            return jsonify({'error': 'Failed to update status'}), 500
 
         logger.info(f"[go-online] driver {driver_id} is now online")
         return jsonify({'success': True, 'status': 'available'}), 200
@@ -616,7 +634,7 @@ def create_driver_api(app: Flask, data_manager):
             data_manager.request_driver_offline(driver_id)
         except Exception as exc:
             logger.error(f"[request-offline] error for {driver_id}: {exc}", exc_info=True)
-            return jsonify({'error': 'Failed to update status', 'detail': str(exc)}), 500
+            return jsonify({'error': 'Failed to update status'}), 500
 
         logger.info(f"[request-offline] driver {driver_id} requested offline (pending admin approval)")
         return jsonify({'success': True, 'status': 'pending_offline'}), 200

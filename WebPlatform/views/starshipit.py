@@ -9,7 +9,7 @@ from integrations.starshipit import StarshipitSync, StarshipitError
 def render(dm):
     sync=StarshipitSync(dm)
     st.header('Starshipit')
-    st.caption('Receive orders from Starshipit, dispatch them in Warex and send supported updates back.')
+    st.caption('Optional Starshipit order importer. Carrier bookings arrive directly through DriverAPI and appear in Orders independently of this setup.')
     configured=sync.client.configured
     links=sync.links(); jobs=sync.jobs()
     a,b,c=st.columns(3)
@@ -17,7 +17,7 @@ def render(dm):
     b.metric('Waiting updates',sum(j['state'] in ('queued','retry') for j in jobs))
     c.metric('Needs attention',sum(j['state']=='blocked' for j in jobs))
     if configured:st.success('Credentials configured. Use Test connection to verify account access.')
-    else:st.info('Ready for configuration. Add the API key and subscription key later; no credentials are needed to explore this page.')
+    else:st.info('Optional importer is off. These settings do not control the Warex carrier API.')
     setup,imports,updates=st.tabs(['Connection & automation','Receive orders','Send updates'])
     with setup:
         st.markdown('Set these Railway variables on **Dashboard and DriverAPI**:')

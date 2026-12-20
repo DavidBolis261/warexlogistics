@@ -15,9 +15,12 @@ def render():
         st.info('Driver access is being configured. Contact dispatch for assistance.')
         return
 
+    if 'driver_http' not in st.session_state:
+        st.session_state.driver_http = requests.Session()
+
     def call(method,path,body=None):
         try:
-            r=requests.request(method,api+path,json=body,headers={'Authorization':'Bearer '+st.session_state.get('driver_token','')},timeout=20)
+            r=st.session_state.driver_http.request(method,api+path,json=body,headers={'Authorization':'Bearer '+st.session_state.get('driver_token','')},timeout=20)
             if r.status_code==401 and st.session_state.get('driver_token'):
                 st.session_state.pop('driver_token',None)
                 st.warning('Your session expired. Sign in again.')
@@ -39,6 +42,7 @@ def render():
             if st.form_submit_button('Sign in',type='primary'):
                 result=call('POST','/api/driver/login',{'phone':phone.strip(),'password':password})
                 if result:
+                    st.session_state.message_cursors=[]
                     st.session_state.driver_token=result['token']
                     st.rerun()
         return
@@ -61,8 +65,8 @@ def render():
     if st.button('Refresh deliveries and messages'):st.rerun()
     if st.session_state.pop('delivery_saved',False):st.success('Delivery update saved.')
     if st.session_state.pop('delivery_email_warning',False):st.warning('Delivery saved, but its email notification needs checking by dispatch.')
-    deliveries,messages=st.tabs(['My deliveries','Messages'])
-    with deliveries:
+    section = st.radio('View', ['My deliveries','Messages'], horizontal=True)
+    if section == 'My deliveries':
         runs_result=call('GET','/api/driver/runs')
         runs=(runs_result or {}).get('runs',[])
         selected_run='current'
@@ -104,10 +108,18 @@ def render():
                                     st.session_state.delivery_saved=True
                                     st.rerun()
         st.caption('Automatic GPS reporting and Apple push notifications require the iOS app. This web portal does not track your location in the background.')
-    with messages:
-        result=call('GET','/api/driver/messages')
+    else:
+        cursors = st.session_state.setdefault('message_cursors',[])
+        suffix = f'?before={cursors[-1]}' if cursors else ''
+        result=call('GET','/api/driver/messages'+suffix)
         if result is not None:
-            if not result.get('messages'):st.info('No messages yet. Contact dispatch below.')
+            if cursors and st.button('Newer messages'):
+                cursors.pop()
+                st.rerun()
+            if len(result.get('messages',[]))==200 and st.button('Earlier messages'):
+                cursors.append(result['messages'][0]['id'])
+                st.rerun()
+            if not result.get('messages'):st.info('No messages on this page.')
             for message in result.get('messages',[]):
                 with st.chat_message('user' if message['direction']=='inbound' else 'assistant'):
                     st.write(message['body'])

@@ -7,70 +7,83 @@ import streamlit.components.v1 as components
 from utils.qr_code import generate_shipping_label_html
 
 
+def parcel_labels(order):
+    import re
+    # Live carrier bookings have parcel-specific tracking codes, even for a single parcel.
+    tracking = str(order.get('tracking_number') or '')
+    if re.fullmatch(r'WRX-[0-9A-F]{24}', tracking) and tracking == order['order_id']:
+        count = int(order['parcels'])
+        for idx in range(1, count+1):
+            yield dict(order, order_id=f"{tracking}-{idx:03d}", parcels=f"{idx} of {count}")
+    else:
+        yield order
+
+
 def render(data_manager):
     """Render print labels page."""
     st.markdown('<div class="section-header">Print Shipping Labels</div>', unsafe_allow_html=True)
 
-    # Get orders
-    orders_df = data_manager.get_orders()
-
-    if orders_df.empty:
-        st.info("No orders to print labels for.")
-        return
-
-    # Filter options
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        status_filter = st.multiselect(
-            "Filter by Status",
-            options=['pending', 'allocated', 'in_transit', 'delivered', 'failed'],
-            default=['pending', 'allocated']
-        )
-
-    with col2:
-        if 'driver_id' in orders_df.columns:
-            drivers = orders_df['driver_id'].dropna().unique().tolist()
-            driver_filter = st.multiselect(
-                "Filter by Driver",
-                options=['All'] + drivers,
-                default=['All']
-            )
-        else:
-            driver_filter = ['All']
-
-    with col3:
-        zone_filter = st.multiselect(
-            "Filter by Zone",
-            options=['All', 'Inner West', 'CBD', 'North', 'South', 'West'],
-            default=['All']
-        )
-
-    # Apply filters
-    filtered_df = orders_df.copy()
-
-    if status_filter:
-        filtered_df = filtered_df[filtered_df['status'].isin(status_filter)]
-
-    if 'driver_id' in filtered_df.columns and driver_filter and 'All' not in driver_filter:
-        filtered_df = filtered_df[filtered_df['driver_id'].isin(driver_filter)]
-
-    if zone_filter and 'All' not in zone_filter and 'zone' in filtered_df.columns:
-        filtered_df = filtered_df[filtered_df['zone'].isin(zone_filter)]
-
-    st.markdown(f"**{len(filtered_df)} labels to print**")
-
+    from data.order_queries import orders, zone_lookup, planning_zone
+    zones = data_manager.get_zones()
+    lookup = zone_lookup(zones)
+    sql = hasattr(data_manager.store,'engine') and data_manager.data_mode != 'demo'
+    if sql:
+        options = data_manager.access.execute("""SELECT DISTINCT driver_id,zone FROM orders
+            WHERE driver_id IS NOT NULL OR zone IS NOT NULL""",read=True)
+    else:
+        frame = data_manager.get_orders()
+        options = frame.to_dict('records')
+    drivers = sorted({r['driver_id'] for r in options if r.get('driver_id')})
+    areas = sorted(set(zones.zone_name) | {r['zone'] for r in options if r.get('zone')} | {'Unzoned'})
+    col1,col2,col3 = st.columns(3)
+    states = col1.multiselect('Status',['pending','allocated','in_transit','delivered','failed'],
+                              default=['pending','allocated'])
+    selected = col2.multiselect('Driver',drivers)
+    regions = col3.multiselect('Zone',areas)
+    query = st.text_input('Find a label',placeholder='Tracking number or customer')
+    filters = (states, selected, regions, query)
+    if st.session_state.get('print_filters') != filters:
+        st.session_state.print_filters = filters
+        st.session_state.batch = 1
+    batch = st.session_state.batch
+    if sql:
+        filtered_df,total = orders(data_manager.store.engine,statuses=states,drivers=selected,
+                                   zones=regions,lookup=lookup,search=query,page=batch,size=25)
+    else:
+        if states and not frame.empty:
+            frame = frame[frame.status.isin(states)]
+        if selected and not frame.empty:
+            frame = frame[frame.driver_id.isin(selected)]
+        if regions and not frame.empty:
+            frame = frame[frame.apply(lambda row:planning_zone(row.get('zone'),row.get('suburb'),lookup)
+                                      in regions,axis=1)]
+        if query and not frame.empty:
+            frame = frame[frame.astype(str).agg(' '.join,axis=1).str.contains(query,case=False,regex=False)]
+        total = len(frame)
+        batch = min(batch, max(1,(total+24)//25))
+        filtered_df = frame.iloc[(batch-1)*25:batch*25]
     if filtered_df.empty:
-        st.warning("No orders match the selected filters.")
+        st.info('No matching labels.')
         return
+    batches = (total+24)//25
+    batch = min(batch,batches)
+    left,middle,right = st.columns([1,2,1])
+    if left.button('Previous batch',disabled=batch==1):
+        st.session_state.batch = batch-1
+        st.rerun()
+    middle.caption(f'{total:,} matching orders · Batch {batch} of {batches} · Up to 25 orders each')
+    if right.button('Next batch',disabled=batch==batches):
+        st.session_state.batch = batch+1
+        st.rerun()
+    st.markdown("### Label preview")
 
-    # Show ALL labels on screen (not just a single preview)
-    st.markdown("### All Labels")
-
+    label_count = 0
     all_labels_inner_html = ""
     for _, order in filtered_df.iterrows():
         order_dict = order.to_dict()
-        all_labels_inner_html += generate_shipping_label_html(order_dict)
+        for parcel in parcel_labels(order_dict):
+            label_count += 1
+            all_labels_inner_html += generate_shipping_label_html(parcel)
 
     # Render all labels in an iframe with scroll
     label_height = min(800, len(filtered_df) * 350)
@@ -84,14 +97,14 @@ def render(data_manager):
         </style>
     </head>
     <body>
-        <div class="label-count">{len(filtered_df)} label(s) shown below</div>
+        <div class="label-count">{len(filtered_df)} order(s) shown below</div>
         {all_labels_inner_html}
     </body>
     </html>
     """, height=max(400, label_height), scrolling=True)
 
     # Print / Download button
-    if st.button("🖨️ Print All Labels", type="primary", use_container_width=True):
+    if st.button("🖨️ Prepare this batch for print", type="primary", use_container_width=True):
         # Generate all labels
         all_labels_html = """
         <!DOCTYPE html>
@@ -114,10 +127,7 @@ def render(data_manager):
         <body>
         """
 
-        for _, order in filtered_df.iterrows():
-            order_dict = order.to_dict()
-            all_labels_html += generate_shipping_label_html(order_dict)
-
+        all_labels_html += all_labels_inner_html
         all_labels_html += """
         </body>
         </html>
@@ -132,15 +142,4 @@ def render(data_manager):
             use_container_width=True
         )
 
-        st.success(f"✅ Generated {len(filtered_df)} shipping labels! Download the HTML file and open it in your browser, then use Ctrl+P (or Cmd+P) to print.")
-
-        # JavaScript to open print dialog
-        st.markdown("""
-        <script>
-        // Auto-open print dialog when labels are generated
-        if (window.labelsGenerated) {
-            window.print();
-        }
-        window.labelsGenerated = true;
-        </script>
-        """, unsafe_allow_html=True)
+        st.success(f"✅ Generated {label_count} shipping labels! Download the HTML file and open it in your browser, then use Ctrl+P (or Cmd+P) to print.")

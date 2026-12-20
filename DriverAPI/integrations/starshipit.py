@@ -94,6 +94,8 @@ class StarshipitSync:
         self.db = dm.access
         self.client = client or StarshipitClient()
         self.account = os.getenv('STARSHIPIT_ACCOUNT', 'primary').strip() or 'primary'
+        if hasattr(dm.store, 'engine') and os.getenv('WAREX_SCHEMA_MANAGED') == '1':
+            return
         self.db.execute('''CREATE TABLE IF NOT EXISTS starshipit_orders (
             account TEXT NOT NULL, remote_id TEXT NOT NULL, local_id TEXT NOT NULL UNIQUE,
             order_number TEXT, remote_status TEXT, snapshot TEXT, imported_at TEXT,
