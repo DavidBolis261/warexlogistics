@@ -220,6 +220,8 @@ def render_login_page(dm, company_name):
     with col_form:
 
         if tab == 'login':
+            if st.session_state.pop('password_reset_done', False):
+                st.success('Password updated. Sign in with the username in your email and your new password.')
             # ── Login form ────────────────────────────────────────────────────
             with st.form("login_form"):
                 username = st.text_input("Username")
@@ -243,7 +245,9 @@ def render_login_page(dm, company_name):
                         else:
                             st.error("Invalid username or password.")
 
-            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("Forgot password?", use_container_width=True):
+                st.query_params['portal'] = 'recovery'
+                st.rerun()
             if os.environ.get("ALLOW_PARTNER_REGISTRATION", "true").lower() == "true" and st.button("Create a partner account →", use_container_width=True):
                 st.session_state.login_tab = 'register'
                 st.rerun()

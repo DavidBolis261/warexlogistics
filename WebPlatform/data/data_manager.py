@@ -838,9 +838,11 @@ class DataManager:
     # === Authentication ===
 
     def _hash_password(self, password, salt=None):
-        """Hash a password with SHA-256 + salt."""
+        """Keep existing logins valid while using PBKDF2 for new passwords."""
         if salt is None:
-            salt = secrets.token_hex(16)
+            salt = 'pbkdf2-600k:' + secrets.token_hex(16)
+        if salt.startswith('pbkdf2-600k:'):
+            return hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 600000).hex(), salt
         pw_hash = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()
         return pw_hash, salt
 
@@ -850,7 +852,7 @@ class DataManager:
         if not user:
             return None
         pw_hash, _ = self._hash_password(password, user['salt'])
-        if pw_hash != user['password_hash']:
+        if not secrets.compare_digest(pw_hash, user['password_hash']):
             return None
         # Create a session token valid for 7 days
         token = secrets.token_urlsafe(32)
