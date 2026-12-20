@@ -56,7 +56,9 @@ data_manager = DataManager()
 create_driver_api(app, data_manager)
 
 # Register external partner API routes
-create_external_api(app, data_manager)
+from api.carrier_live import configure_live
+if not configure_live(app, data_manager.store, os.environ):
+    create_external_api(app, data_manager)
 
 # Dormant unless separately enabled; does not create tables or operational orders.
 from integrations.carrier_setup import configure_carrier_uat
