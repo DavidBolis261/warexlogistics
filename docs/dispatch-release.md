@@ -33,3 +33,21 @@ On the local PostgreSQL 18 run, 64 API and integration tests and 13 dashboard te
 6. Measure staging latency and errors under concurrent dashboard and API traffic. Compare the median and slowest 5% against the previous build. Check connection usage, query plans, duplicate assignments, stale reads, and failed notifications. Verify provider delivery separately with an approved test recipient.
 7. Leave `WAREX_EMAIL_QUEUE` unset for synchronous mail during the initial rollout. To test the optional queue separately, migrate first, configure a mock mail transport in isolation, set `WAREX_EMAIL_QUEUE=1` in both services and a dedicated worker using the same database, and run `python3 DriverAPI/mail_worker.py`. Verify retries, duplicate suppression, and backlog recovery before enabling it with real delivery. Never enable producers without a working consumer.
 8. Keep production deployment separate from local testing. Record existing revisions and configuration. Release one service at a time only after compatibility checks pass. Monitor request errors, tracking, label generation and latency. On regression, revert the affected service and its flags to the recorded revision and configuration. Keep additive schema changes in place. If using queued mail, pause producers and reconcile pending jobs before resuming synchronous sending. Never replay real bookings for verification.
+
+## Version history and recovery
+
+- `archive/main-5b66302` preserves the original GitHub main branch.
+- `stable/production-11a4497` records the verified running source for both Railway services before this release. It corresponds to the remote `codex/restore-railway` revision. The local branch of the same name also contains unpublished documentation history. Recover from the tag.
+- `candidate/dispatch-0421b8c` records the backend changes that passed the 77 local tests and dashboard smoke checks. It is a candidate pending hosted validation.
+
+To inspect or test the original production source without altering the current checkout, create a separate working tree.
+
+```sh
+git fetch origin --tags
+git rev-parse 'stable/production-11a4497^{commit}'
+git worktree add -b codex/recover-11a4497 ../warex-recovery stable/production-11a4497
+```
+
+The expected full commit is `11a44978650b51bf1f601d41926b8da09f29c21c`. Creating a working tree does not deploy anything. To roll back a release, select the previous successful deployment for each affected service in Railway and verify its commit, service root, variables and start command before restoring it. Confirm health and existing tracking reads afterward. If previous deployments are unavailable, deploy the verified tag revision from a recovery branch. Avoid force pushes and branch resets.
+
+For future releases, keep each change on a feature branch with a descriptive commit and associated tests. Record the previous running commit and configuration changes before deploying. Push annotated candidate tags after local checks and add a new stable tag only after verifying the running version. Never move an existing stable tag. Exclude secrets, customer data, database exports and local handoff material from commits. Git recovers source code. It does not recover database contents or Railway secrets.
