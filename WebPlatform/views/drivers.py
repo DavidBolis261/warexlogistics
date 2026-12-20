@@ -1,4 +1,5 @@
 import streamlit as st
+from html import escape
 import pandas as pd
 
 from config.constants import ZONES, VEHICLE_TYPES
@@ -76,8 +77,8 @@ def render(drivers_df, data_manager, orders_df=None):
                     <div class="driver-card">
                         <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                             <div>
-                                <div class="driver-name">{driver['name']}</div>
-                                <div class="driver-vehicle">{driver_id} &bull; {driver['vehicle_type']} &bull; {driver['plate']}</div>
+                                <div class="driver-name">{escape(str(driver['name']))}</div>
+                                <div class="driver-vehicle">{driver_id} &bull; {driver['vehicle_type']} &bull; {escape(str(driver['plate']))}</div>
                                 <div style="font-family: 'DM Sans', sans-serif; font-size: 0.85rem; color: rgba(255,255,255,0.5); margin-top: 0.25rem;">
                                     {driver['current_zone']} &bull; {driver['phone']}
                                 </div>
@@ -144,7 +145,11 @@ def render(drivers_df, data_manager, orders_df=None):
                 col_yes, col_no = st.columns(2)
                 with col_yes:
                     if st.button("Yes, Delete", key=f"confirm_del_{driver_id}", type="primary", use_container_width=True):
-                        data_manager.delete_driver(driver_id)
+                        try:
+                            data_manager.delete_driver(driver_id)
+                        except ValueError as exc:
+                            st.warning(str(exc))
+                            st.stop()
                         st.session_state.pop('confirm_delete_driver', None)
                         st.success(f"Driver {driver['name']} deleted.")
                         st.rerun()
@@ -200,6 +205,7 @@ def _render_edit_form(driver, data_manager):
 
         with col1:
             edit_name = st.text_input("Driver Name", value=driver['name'])
+            st.caption("Changing the phone number revokes sign-in. Set a new password under Driver Access.")
             edit_phone = st.text_input("Phone Number", value=driver.get('phone', ''))
 
         with col2:

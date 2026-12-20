@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+from html import escape
 import pydeck as pdk
 from datetime import datetime
 
@@ -32,12 +33,14 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                 run_row = active_runs[active_runs['run_id'] == selected_run_id].iloc[0]
 
                 # Get orders for this run
-                run_orders = orders_df[
-                    (orders_df['status'].isin(['allocated', 'in_transit'])) &
-                    (orders_df['driver_id'] == run_row['driver_id'])
-                ] if not orders_df.empty else pd.DataFrame()
+                run_orders = data_manager.get_run_orders(selected_run_id)
+                if not run_orders.empty:
+                    run_orders = run_orders[run_orders.status.isin(['allocated','in_transit']) &
+                                            (run_orders.driver_id == run_row.driver_id)]
 
                 if not run_orders.empty:
+                    st.dataframe(run_orders[['stop_sequence','order_id','customer','address','suburb','status']],
+                                 use_container_width=True, hide_index=True)
                     # Geocode all stops
                     waypoints = []
                     map_markers = []
@@ -52,8 +55,8 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                         coords = geocode_address(address, suburb, state, postcode)
 
                         # Fallback to suburb coords
-                        if not coords and suburb in SUBURB_COORDS:
-                            coords = SUBURB_COORDS[suburb]
+                        if not coords:
+                            coords = SUBURB_COORDS.get((suburb or '').title())
 
                         if coords:
                             lat, lng = coords
@@ -66,14 +69,16 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                                 'order_id': order.get('order_id', ''),
                                 'customer': order.get('customer', ''),
                                 'address': f"{address}, {suburb} {postcode}",
-                                'stop_number': len(waypoints),
+                                'stop_number': str(order['stop_sequence']),
                                 'color': [16, 185, 129, 200],  # Green
                                 'size': 120
                             })
 
-                    if waypoints and len(waypoints) >= 2:
+                    if len(waypoints) < len(run_orders):
+                        st.caption(f'{len(run_orders)-len(waypoints)} stops have no map coordinates. They remain on the run.')
+                    if waypoints:
                         # Get route polyline from Google
-                        polyline = get_route_polyline(waypoints)
+                        polyline = get_route_polyline(waypoints) if len(waypoints)>1 else None
                         route_coords = []
 
                         if polyline:
@@ -143,7 +148,7 @@ def render(orders_df, drivers_df, runs_df, data_manager):
 
                             # Tooltip
                             tooltip = {
-                                "html": "<b>Stop #{stop_number}</b><br/><b>{order_id}</b><br/>{customer}<br/>{address}",
+                                "text": "Stop #{stop_number} · {order_id} · {customer} · {address}",
                                 "style": {
                                     "backgroundColor": "rgba(0,0,0,0.8)",
                                     "color": "white",
@@ -169,7 +174,7 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                             </div>
                             """, unsafe_allow_html=True)
                         else:
-                            st.warning("Unable to geocode addresses for this run.")
+                            st.info("No mapped stops. Check the addresses and map configuration.")
                     else:
                         st.info(f"No valid stops found for this run. Make sure orders have valid addresses.")
                 else:
@@ -182,71 +187,65 @@ def render(orders_df, drivers_df, runs_df, data_manager):
     with col1:
         st.markdown("### Create New Run")
 
-        selected_zone = st.selectbox(
-            "Select Zone",
-            list(ZONE_MAPPING.keys())
-        )
-
-        zone_suburbs = ZONE_MAPPING.get(selected_zone, [])
-
-        if not orders_df.empty and 'suburb' in orders_df.columns:
-            zone_orders = orders_df[
-                (orders_df['suburb'].isin(zone_suburbs)) &
-                (orders_df['status'] == 'pending')
-            ]
+        from data.order_queries import planning_zone, zone_lookup
+        zones = data_manager.get_zones()
+        lookup = zone_lookup(zones)
+        eligible = orders_df.copy()
+        if not eligible.empty:
+            eligible = eligible[eligible.status.isin(['pending','allocated'])].copy()
+        eligible['planning_zone'] = [planning_zone(r.get('zone'), r.get('suburb'), lookup)
+                                     for _, r in eligible.iterrows()]
+        choices = sorted(set(zones.zone_name) | set(eligible.planning_zone) | {'Unzoned'})
+        counts = eligible.planning_zone.value_counts().to_dict()
+        selected_zone = st.selectbox("Select Zone", ["All zones"] + choices,
+            format_func=lambda z: f"{z} ({len(eligible) if z=='All zones' else counts.get(z,0)})")
+        zone_orders = eligible if selected_zone == "All zones" else eligible[eligible.planning_zone == selected_zone]
+        st.caption("Unzoned includes every suburb without a zone. Override the zone in Orders.")
+        if drivers_df.empty:
+            st.info('Add a driver to create a run.')
         else:
-            zone_orders = orders_df.iloc[0:0]  # empty DataFrame
-
-        st.info(f"{len(zone_orders)} pending orders in {selected_zone}")
+            names = drivers_df.set_index('driver_id').name.to_dict()
+            driver_id = st.selectbox('Assign Driver', list(names), format_func=lambda d:f'{names[d]} · {d}')
+            assigned_driver = names[driver_id]
+            if not zone_orders.empty:
+                zone_orders = zone_orders[zone_orders.driver_id.fillna('').isin(['',driver_id])]
+        st.info(f"{len(zone_orders)} eligible orders in {selected_zone}")
 
         if zone_orders.empty:
-            st.warning("No pending orders in this zone. Create orders first or select a different zone.")
+            st.warning("No more stops for this driver and zone.")
         else:
+            max_stops = int(data_manager.get_setting('max_stops_per_run', '15'))
+            if 'max_stops' in zones and selected_zone in zones.zone_name.values:
+                max_stops = min(max_stops, int(zones.set_index('zone_name').loc[selected_zone,'max_stops']))
+            st.caption(f"Planning target: up to {max_stops} stops · {data_manager.get_setting('max_run_duration', '4')} hours")
             selected_order_ids = st.multiselect(
                 "Select orders for this run",
                 zone_orders['order_id'].tolist(),
-                default=zone_orders['order_id'].tolist()[:5] if len(zone_orders) > 0 else []
+                default=zone_orders['order_id'].tolist()[:max_stops] if len(zone_orders) > 0 else []
             )
 
-            # Driver selection
             if not drivers_df.empty:
-                available_drivers = drivers_df[drivers_df['status'] == 'available']
-                if available_drivers.empty:
-                    st.warning("No available drivers. Update driver status first.")
-                    driver_options = drivers_df['name'].tolist()
-                else:
-                    driver_options = available_drivers['name'].tolist()
-            else:
-                driver_options = []
-                st.warning("No drivers registered. Add drivers first.")
-
-            if driver_options:
-                assigned_driver = st.selectbox("Assign Driver", driver_options)
-
                 # Show selected orders summary
                 if selected_order_ids:
                     st.markdown(f"**Run Summary:** {len(selected_order_ids)} stops for {assigned_driver} in {selected_zone}")
 
                     # Show the selected orders
-                    selected_details = zone_orders[zone_orders['order_id'].isin(selected_order_ids)]
+                    selected_details = zone_orders.set_index('order_id',drop=False).loc[selected_order_ids]
                     for _, order in selected_details.iterrows():
                         st.markdown(f"""
                         <div style="padding: 0.5rem; margin: 0.25rem 0; background: rgba(255,255,255,0.05); border-radius: 6px; font-size: 0.85rem;">
-                            <strong>{order['order_id']}</strong> &bull; {order['customer']} &bull; {order['address']}, {order['suburb']}
+                            <strong>{order['order_id']}</strong> &bull; {escape(str(order['customer']))} &bull; {escape(str(order['address']))}, {escape(str(order['suburb']))}
                         </div>
                         """, unsafe_allow_html=True)
 
                 if st.button("Create Run", use_container_width=True, type="primary",
-                             disabled=not selected_order_ids):
+                             disabled=not selected_order_ids or len(selected_order_ids) > max_stops):
                     if not selected_order_ids:
                         st.error("Select at least one order for the run.")
                     else:
-                        # Get driver_id
-                        driver_row = drivers_df[drivers_df['name'] == assigned_driver]
-                        driver_id = driver_row.iloc[0]['driver_id'] if not driver_row.empty else assigned_driver
-
+                        run_zones = selected_details.planning_zone.unique()
                         result = data_manager.create_run(
-                            zone=selected_zone,
+                            zone=run_zones[0] if len(run_zones)==1 else 'Multiple zones',
                             driver_id=driver_id,
                             driver_name=assigned_driver,
                             order_ids=selected_order_ids,
@@ -255,7 +254,7 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                             st.success(f"Run {result['run_id']} created with {len(selected_order_ids)} stops assigned to {assigned_driver}")
                             st.rerun()
                         else:
-                            st.error("Failed to create run.")
+                            st.error(result.get("error", "Failed to create run."))
 
     with col2:
         st.markdown("### Active Runs")
@@ -277,8 +276,8 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                     st.markdown(f"""
                     <div class="order-card">
                         <div class="order-id">{run['run_id']}</div>
-                        <div class="order-customer">{run.get('driver_name', 'Unassigned')}</div>
-                        <div class="order-address">{run.get('zone', '')} &bull; {completed}/{total_stops} stops</div>
+                        <div class="order-customer">{escape(str(run.get('driver_name', 'Unassigned')))}</div>
+                        <div class="order-address">{escape(str(run.get('zone', '')))} &bull; {completed}/{total_stops} stops</div>
                         <div style="margin-top: 0.75rem; background: rgba(255,255,255,0.1); border-radius: 4px; height: 6px; overflow: hidden;">
                             <div style="background: {progress_color}; height: 100%; width: {progress}%;"></div>
                         </div>
@@ -286,24 +285,23 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                     """, unsafe_allow_html=True)
 
                     # Action buttons per run
-                    col_a, col_b, col_c = st.columns(3)
-                    with col_a:
-                        if st.button("+ Stop", key=f"stop_{run['run_id']}",
-                                     use_container_width=True,
-                                     disabled=completed >= total_stops):
-                            data_manager.update_run_progress(run['run_id'], completed + 1)
-                            st.rerun()
+                    st.caption('Progress updates automatically as drivers finish deliveries.')
+                    col_b, col_c = st.columns(2)
                     with col_b:
                         if st.button("Complete", key=f"complete_{run['run_id']}",
                                      use_container_width=True):
-                            data_manager.complete_run(run['run_id'])
+                            if not data_manager.complete_run(run['run_id'])['success']:
+                                st.warning('Every stop needs a delivered or failed outcome first.')
+                                st.stop()
                             st.success(f"Run {run['run_id']} completed!")
                             st.rerun()
                     with col_c:
                         if st.button("Cancel", key=f"cancel_run_{run['run_id']}",
                                      use_container_width=True):
-                            data_manager.cancel_run(run['run_id'])
-                            st.info(f"Run {run['run_id']} cancelled. Orders reverted to pending.")
+                            if not data_manager.cancel_run(run['run_id'])['success']:
+                                st.warning('This run has already closed.')
+                                st.stop()
+                            st.info(f"Run {run['run_id']} cancelled. Unfinished stops returned to pending.")
                             st.rerun()
 
     # Completed / Cancelled Runs
@@ -320,7 +318,7 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                     <div style="display: flex; justify-content: space-between;">
                         <div>
                             <div class="order-id">{run['run_id']}</div>
-                            <div class="order-customer">{run.get('driver_name', '')} &bull; {run.get('zone', '')}</div>
+                            <div class="order-customer">{escape(str(run.get('driver_name', '')))} &bull; {escape(str(run.get('zone', '')))}</div>
                             <div class="order-address">{run.get('completed', 0)}/{run.get('total_stops', 0)} stops</div>
                         </div>
                         <span class="status-badge" style="color: {status_color};">{run['status']}</span>

@@ -6,7 +6,7 @@ try:
 except ImportError:
     from backports.zoneinfo import ZoneInfo
 
-from config.constants import ZONE_MAPPING, ZONES
+from data.dispatch import DispatchConflict
 from streamlit_searchbox import st_searchbox
 from utils.address_autocomplete import search_addresses, get_place_id_from_description, get_address_details, parse_simple_address
 
@@ -22,7 +22,7 @@ def _fmt_sydney(ts):
         if isinstance(ts, str):
             ts = datetime.fromisoformat(ts)
         if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=ZoneInfo("UTC"))
+            ts = ts.replace(tzinfo=SYDNEY_TZ)
         return ts.astimezone(SYDNEY_TZ).strftime('%d/%m/%Y %H:%M')
     except Exception:
         return str(ts)
@@ -33,129 +33,101 @@ STATUS_LABELS = {
     'allocated': 'Allocated',
     'in_transit': 'In Transit',
     'delivered': 'Delivered',
-    'failed': 'Cancelled',
+    'failed': 'Failed',
 }
 
 
 def render(orders_df, drivers_df, data_manager, zone_filter, service_filter, status_filter):
     st.markdown('<div class="section-header">Order Management</div>', unsafe_allow_html=True)
-
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "Pending", "In Transit", "Completed", "Inbound Receipts", "WMS Import",
-    ])
-
-    if not orders_df.empty:
-        filtered_df = orders_df.copy()
-
-        # Apply filters from sidebar
-        if zone_filter and 'suburb' in filtered_df.columns:
-            selected_suburbs = []
-            for zone in zone_filter:
-                selected_suburbs.extend(ZONE_MAPPING.get(zone, []))
-            if selected_suburbs:
-                filtered_df = filtered_df[filtered_df['suburb'].isin(selected_suburbs)]
-
-        if service_filter and 'service_level' in filtered_df.columns:
-            filtered_df = filtered_df[filtered_df['service_level'].isin(service_filter)]
-
-        if status_filter and 'status' in filtered_df.columns:
-            filtered_df = filtered_df[filtered_df['status'].isin(status_filter)]
-    else:
-        filtered_df = orders_df
-
-    with tab1:
-        _render_pending(filtered_df, drivers_df, data_manager)
-
-    with tab2:
-        _render_in_transit(filtered_df, drivers_df, data_manager)
-
-    with tab3:
-        _render_completed(filtered_df)
-
-    with tab4:
-        _render_inbound_receipts(data_manager)
-
-    with tab5:
-        _render_wms_import(data_manager)
-
-
-def _render_all_orders(orders_df, drivers_df, data_manager):
-    col1, col2, col3 = st.columns([2, 1, 1])
-    with col1:
-        search = st.text_input("Search orders...", placeholder="Order ID, customer name, tracking number, or address")
-    with col2:
-        sort_by = st.selectbox("Sort by", ["Created (newest)", "Created (oldest)", "Service Level", "Status"])
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("New Order", use_container_width=True):
-            st.session_state['show_new_order_form'] = True
-
-    # New order form
     if st.session_state.get('show_new_order_form'):
         _render_new_order_form(data_manager)
+        if st.button('Close new order form'):
+            st.session_state.show_new_order_form = False
+            st.rerun()
 
-    if orders_df.empty:
-        st.info("No orders yet. Click 'New Order' to create your first order.")
+    from data.order_queries import orders, zone_lookup, planning_zone
+    groups = {"All Orders": [], "Pending": ["pending"], "In Transit": ["allocated","in_transit"],
+              "Completed": ["delivered","failed"]}
+    section = st.radio('Order view', list(groups) + ['Inbound Receipts', 'WMS Import'],
+                       horizontal=True, label_visibility='collapsed')
+    if section == 'Inbound Receipts':
+        return _render_inbound_receipts(data_manager)
+    if section == 'WMS Import':
+        return _render_wms_import(data_manager)
+    c1, c2, c3 = st.columns([2,1,1])
+    search = c1.text_input("Search orders", placeholder="Order, tracking number, customer or address").strip()
+    sort = c2.selectbox("Sort by", ["Created (newest)", "Created (oldest)", "Service Level", "Status"])
+    with c3:
+        st.write("")
+        if st.button("New Order", type='primary', use_container_width=True):
+            st.session_state.show_new_order_form = True
+            st.rerun()
+    statuses = groups[section]
+    if status_filter:
+        statuses = list(set(statuses or status_filter).intersection(status_filter))
+        if not statuses:
+            st.info('Clear the status filter to see this view.')
+            return
+    lookup = zone_lookup(data_manager.get_zones()) if zone_filter else {}
+    key = (section, search, sort, zone_filter, service_filter, status_filter)
+    if st.session_state.get('orders_query') != key:
+        st.session_state.orders_query = key
+        st.session_state.orders_page = 1
+    page = st.session_state.orders_page
+    if orders_df is None:
+        rows, total = orders(data_manager.store.engine, statuses=statuses, services=service_filter,
+                             zones=zone_filter, lookup=lookup, search=search, sort=sort,
+                             page=page, size=ITEMS_PER_PAGE)
+    else:
+        rows = orders_df.copy()
+        if not rows.empty and statuses:
+            rows = rows[rows.status.isin(statuses)]
+        if not rows.empty and service_filter:
+            rows = rows[rows.service_level.isin(service_filter)]
+        if not rows.empty and zone_filter:
+            rows = rows[rows.apply(lambda r: planning_zone(r.get('zone'),r.get('suburb'),lookup)
+                                   in zone_filter, axis=1)]
+        if not rows.empty and search:
+            columns = ['order_id','tracking_number','customer','address','suburb']
+            rows = rows[rows.reindex(columns=columns).fillna('').astype(str).agg(' '.join, axis=1)
+                        .str.contains(search, regex=False, case=False)]
+        if not rows.empty:
+            rows = rows.sort_values({'Status':'status','Service Level':'service_level'}.get(sort,'created_at'),
+                                    ascending=sort!='Created (newest)')
+        total = len(rows)
+        page = min(page, max(1, (total+ITEMS_PER_PAGE-1)//ITEMS_PER_PAGE))
+        rows = rows.iloc[(page-1)*ITEMS_PER_PAGE:page*ITEMS_PER_PAGE].copy()
+    if not total:
+        st.info("No matching orders. Adjust the filters or create a new order.")
         return
+    pages = (total + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+    page = min(page, pages)
+    prev, summary, nxt = st.columns([1,2,1])
+    if prev.button('Previous', disabled=page<=1, use_container_width=True):
+        st.session_state.orders_page = page - 1
+        st.rerun()
+    summary.caption(f'{total:,} orders  ·  Page {page} of {pages}')
+    if nxt.button('Next', disabled=page>=pages, use_container_width=True):
+        st.session_state.orders_page = page + 1
+        st.rerun()
+    if not drivers_df.empty:
+        rows['assigned_id'] = rows.driver_id.fillna('')
+        names = dict(zip(drivers_df.driver_id, drivers_df.name))
+        rows['driver_id'] = rows.driver_id.map(lambda value: names.get(value, value))
+    try:
+        {"All Orders":_render_all_orders, "Pending":_render_pending,
+         "In Transit":_render_in_transit, "Completed":_render_completed}[section](rows, drivers_df, data_manager)
+    except ValueError as exc:
+        st.warning(str(exc))
 
+
+def _render_all_orders(page_df, drivers_df, data_manager):
+    zones = data_manager.get_zones().zone_name.tolist()
     # Build driver options list once
     driver_options = []
     if not drivers_df.empty:
         available = drivers_df[drivers_df['status'] == 'available']['name'].tolist()
         driver_options = available if available else drivers_df['name'].tolist()
-
-    # Apply search
-    if search:
-        mask = (
-            orders_df['order_id'].str.contains(search, case=False, na=False) |
-            orders_df['customer'].str.contains(search, case=False, na=False) |
-            orders_df['address'].str.contains(search, case=False, na=False)
-        )
-        if 'tracking_number' in orders_df.columns:
-            mask = mask | orders_df['tracking_number'].str.contains(search, case=False, na=False)
-        orders_df = orders_df[mask]
-
-    # Apply sorting
-    if sort_by == "Created (newest)" and 'created_at' in orders_df.columns:
-        orders_df = orders_df.sort_values('created_at', ascending=False)
-    elif sort_by == "Created (oldest)" and 'created_at' in orders_df.columns:
-        orders_df = orders_df.sort_values('created_at', ascending=True)
-    elif sort_by == "Service Level" and 'service_level' in orders_df.columns:
-        service_order = {'express': 0, 'standard': 1, 'economy': 2}
-        orders_df = orders_df.sort_values(
-            'service_level', key=lambda x: x.map(service_order).fillna(99)
-        )
-    elif sort_by == "Status" and 'status' in orders_df.columns:
-        status_order = {'pending': 0, 'allocated': 1, 'in_transit': 2, 'delivered': 3, 'failed': 4}
-        orders_df = orders_df.sort_values(
-            'status', key=lambda x: x.map(status_order).fillna(99)
-        )
-
-    # Pagination
-    total_orders = len(orders_df)
-    total_pages = max(1, (total_orders + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-
-    if total_orders > ITEMS_PER_PAGE:
-        col_prev, col_page, col_next = st.columns([1, 2, 1])
-        current_page = st.session_state.get('orders_page', 1)
-        current_page = min(current_page, total_pages)
-
-        with col_prev:
-            if st.button("Previous", disabled=current_page <= 1, use_container_width=True):
-                st.session_state['orders_page'] = current_page - 1
-                st.rerun()
-        with col_page:
-            st.markdown(f"<div style='text-align:center; padding:0.5rem;'>Page {current_page} of {total_pages} ({total_orders} orders)</div>", unsafe_allow_html=True)
-        with col_next:
-            if st.button("Next", disabled=current_page >= total_pages, use_container_width=True):
-                st.session_state['orders_page'] = current_page + 1
-                st.rerun()
-
-        start_idx = (current_page - 1) * ITEMS_PER_PAGE
-        end_idx = start_idx + ITEMS_PER_PAGE
-        page_df = orders_df.iloc[start_idx:end_idx]
-    else:
-        page_df = orders_df
 
     for _, order in page_df.iterrows():
         status_class = f"status-{order['status'].replace('_', '-')}"
@@ -232,10 +204,10 @@ def _render_all_orders(orders_df, drivers_df, data_manager):
                 )
 
             with uc2:
-                zone_options = ["None"] + ZONES
+                zone_options = ["None"] + zones + ([current_zone] if current_zone and current_zone not in zones else [])
                 zone_idx = 0
-                if current_zone in ZONES:
-                    zone_idx = ZONES.index(current_zone) + 1
+                if current_zone in zone_options:
+                    zone_idx = zone_options.index(current_zone)
                 new_zone = st.selectbox(
                     "Zone",
                     zone_options,
@@ -244,10 +216,10 @@ def _render_all_orders(orders_df, drivers_df, data_manager):
                 )
 
             with uc3:
-                driver_list = ["None"] + driver_options
+                driver_list = ["None"] + driver_options + ([current_driver] if current_driver and current_driver not in driver_options else [])
                 driver_idx = 0
-                if current_driver in driver_options:
-                    driver_idx = driver_options.index(current_driver) + 1
+                if current_driver in driver_list:
+                    driver_idx = driver_list.index(current_driver)
                 new_driver = st.selectbox(
                     "Driver",
                     driver_list,
@@ -267,7 +239,7 @@ def _render_all_orders(orders_df, drivers_df, data_manager):
             bc1, bc2, bc3 = st.columns(3)
             with bc1:
                 if st.button("💾 Save Changes", key=f"save_{order_id}", use_container_width=True, disabled=not updates):
-                    data_manager.update_order(order_id, **updates)
+                    data_manager.update_order(order_id, expected_status=current_status, expected_driver=order.get("assigned_id"), **updates)
                     st.success("Order updated!")
                     st.rerun()
 
@@ -299,6 +271,8 @@ def _render_new_order_form(data_manager):
     # Address autocomplete OUTSIDE the form (interactive components can't be in forms)
     has_api_key = bool(os.environ.get('GOOGLE_PLACES_API_KEY'))
 
+    if not has_api_key:
+        st.info('Address suggestions are awaiting setup. You can enter the full address manually below. See Integrations for connection status.')
     if has_api_key:
         st.markdown("### 📍 Address Autocomplete")
         col1, col2 = st.columns(2)
@@ -444,7 +418,7 @@ def _render_new_order_form(data_manager):
             # Extract driver_id from selection
             driver_id = ""
             if selected_driver and selected_driver != "-- Select a driver *":
-                driver_id = selected_driver.split("(")[1].strip(")")
+                driver_id = selected_driver.rsplit("(",1)[1].strip(")")
 
         with col2:
             special_instructions = st.text_area("Special Instructions", height=100)
@@ -485,12 +459,18 @@ def _render_new_order_form(data_manager):
                     'pickup_contact': pickup_contact,
                     'pickup_phone': pickup_phone,
                 }
-                result = data_manager.create_order(order_data)
+                try:
+                    result = data_manager.create_order(order_data)
+                except DispatchConflict as exc:
+                    st.warning(str(exc))
+                    return
                 if result.get('success'):
                     tracking = result.get('tracking_number', '')
                     st.success(f"Order {result.get('order_id', '')} created! Tracking: {tracking}")
                     if result.get('wms_pushed'):
                         st.info("Order pushed to .wms")
+                    if result.get('email_queued'):
+                        st.info('Confirmation email queued.')
                     if result.get('email_sent'):
                         st.info(f"📧 Confirmation email sent to {order_data.get('email', '')}")
                     # Clear parsed addresses and bump form version so the next
@@ -504,85 +484,17 @@ def _render_new_order_form(data_manager):
                     st.error(f"Failed to create order: {result.get('error', 'Unknown error')}")
 
 
-def _render_pending(orders_df, drivers_df, data_manager):
-    # Add search field and New Order button
-    col1, col2 = st.columns([3, 1])
-    with col1:
-        search = st.text_input("Search pending orders...", placeholder="Order ID, customer name, tracking number, or address", key="pending_search")
-    with col2:
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("New Order", use_container_width=True, key="pending_new_order"):
-            st.session_state['show_new_order_form'] = True
-
-    # New order form
-    if st.session_state.get('show_new_order_form'):
-        _render_new_order_form(data_manager)
-
-    if orders_df.empty:
-        st.info("No orders to display.")
-        return
-
-    # Filter for pending orders (status='pending' or no driver allocated)
-    pending = orders_df[(orders_df['status'] == 'pending') | (orders_df['driver_id'].isna()) | (orders_df['driver_id'] == '')]
-
-    # Apply search filter
-    if search:
-        mask = (
-            pending['order_id'].str.contains(search, case=False, na=False) |
-            pending['customer'].str.contains(search, case=False, na=False) |
-            pending['address'].str.contains(search, case=False, na=False)
-        )
-        if 'tracking_number' in pending.columns:
-            mask = mask | pending['tracking_number'].str.contains(search, case=False, na=False)
-        pending = pending[mask]
-
-    st.info(f"{len(pending)} orders awaiting allocation")
-
-    if pending.empty:
-        st.success("All orders have been allocated!")
-        return
-
-    col1, col2 = st.columns([1, 1])
-    with col1:
-        selected_orders = st.multiselect(
-            "Select orders for bulk allocation",
-            pending['order_id'].tolist(),
-            key="pending_bulk_select"
-        )
-    with col2:
-        if not drivers_df.empty:
-            driver_options = drivers_df[drivers_df['status'] == 'available']['name'].tolist()
-            if not driver_options:
-                driver_options = drivers_df['name'].tolist()
-        else:
-            driver_options = []
-        assigned_driver = st.selectbox("Assign to driver", ["Select driver..."] + driver_options, key="pending_driver_select")
-
-    if st.button("Allocate Selected Orders", disabled=not selected_orders or assigned_driver == "Select driver...", key="pending_allocate_btn"):
-        for oid in selected_orders:
-            data_manager.allocate_order(oid, assigned_driver)
-        st.success(f"{len(selected_orders)} orders allocated to {assigned_driver}")
+def _render_pending(pending, drivers_df, data_manager):
+    zones = data_manager.get_zones().zone_name.tolist()
+    st.caption("Bulk allocation applies to selected orders on this page.")
+    selected_orders = st.multiselect('Select orders for allocation',pending.order_id.tolist())
+    names = {} if drivers_df.empty else drivers_df.set_index('driver_id').name.to_dict()
+    assigned_driver = st.selectbox('Assign to driver', list(names), index=None,
+                                   format_func=lambda key:f"{names[key]} · {key}")
+    if st.button("Allocate Selected Orders", disabled=not selected_orders or not assigned_driver, key="pending_allocate_btn"):
+        data_manager.allocate_orders(selected_orders, assigned_driver)
+        st.success(f"{len(selected_orders)} orders allocated.")
         st.rerun()
-
-    # Pagination
-    total_pending = len(pending)
-    total_pages = max(1, (total_pending + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-    if total_pending > ITEMS_PER_PAGE:
-        p_col1, p_col2, p_col3 = st.columns([1, 2, 1])
-        current_page = st.session_state.get('pending_page', 1)
-        current_page = min(current_page, total_pages)
-        with p_col1:
-            if st.button("← Prev", disabled=current_page <= 1, use_container_width=True, key="pending_prev"):
-                st.session_state['pending_page'] = current_page - 1
-                st.rerun()
-        with p_col2:
-            st.markdown(f"<div style='text-align:center; padding:0.5rem;'>Page {current_page} of {total_pages}</div>", unsafe_allow_html=True)
-        with p_col3:
-            if st.button("Next →", disabled=current_page >= total_pages, use_container_width=True, key="pending_next"):
-                st.session_state['pending_page'] = current_page + 1
-                st.rerun()
-        start_idx = (current_page - 1) * ITEMS_PER_PAGE
-        pending = pending.iloc[start_idx:start_idx + ITEMS_PER_PAGE]
 
     for _, order in pending.iterrows():
         order_id = order['order_id']
@@ -678,14 +590,16 @@ def _render_pending(orders_df, drivers_df, data_manager):
                     key=f"pend_status_{order_id}",
                 )
             with uc2:
-                zone_options = ["None"] + ZONES
-                zone_idx = ZONES.index(current_zone) + 1 if current_zone in ZONES else 0
+                zone_options = ["None"] + zones + ([current_zone] if current_zone and current_zone not in zones else [])
+                zone_idx = zone_options.index(current_zone) if current_zone in zone_options else 0
                 new_zone = st.selectbox("Zone", zone_options, index=zone_idx, key=f"pend_zone_{order_id}")
             with uc3:
                 if not drivers_df.empty:
                     drv_opts = drivers_df[drivers_df['status'] == 'available']['name'].tolist() or drivers_df['name'].tolist()
                 else:
                     drv_opts = []
+                if current_driver and current_driver not in drv_opts:
+                    drv_opts.append(current_driver)
                 driver_list = ["None"] + drv_opts
                 driver_idx = drv_opts.index(current_driver) + 1 if current_driver in drv_opts else 0
                 new_driver = st.selectbox("Driver", driver_list, index=driver_idx, key=f"pend_driver_{order_id}")
@@ -706,7 +620,7 @@ def _render_pending(orders_df, drivers_df, data_manager):
             bc1, bc2, bc3 = st.columns(3)
             with bc1:
                 if st.button("💾 Save Changes", key=f"pend_save_{order_id}", use_container_width=True, disabled=not updates):
-                    data_manager.update_order(order_id, **updates)
+                    data_manager.update_order(order_id, expected_status=current_status, expected_driver=order.get("assigned_id"), **updates)
                     st.success("✅ Order updated! Driver app will reflect changes on next refresh.")
                     st.rerun()
             with bc2:
@@ -728,68 +642,22 @@ def _render_pending(orders_df, drivers_df, data_manager):
                         st.error(f"Failed: {result.get('error', 'Unknown error')}")
 
 
-def _render_in_transit(orders_df, drivers_df, data_manager):
-    # Add search field
-    search = st.text_input("Search in transit orders...", placeholder="Order ID, customer name, tracking number, or address", key="transit_search")
-
-    if orders_df.empty:
-        st.info("No orders in transit.")
-        return
-
-    # Show both in_transit AND allocated orders (allocated means assigned to driver but not yet picked up)
-    in_transit = orders_df[orders_df['status'].isin(['in_transit', 'allocated'])]
-
-    # Apply search filter
-    if search:
-        mask = (
-            in_transit['order_id'].str.contains(search, case=False, na=False) |
-            in_transit['customer'].str.contains(search, case=False, na=False) |
-            in_transit['address'].str.contains(search, case=False, na=False)
-        )
-        if 'tracking_number' in in_transit.columns:
-            mask = mask | in_transit['tracking_number'].str.contains(search, case=False, na=False)
-        in_transit = in_transit[mask]
-
-    st.info(f"{len(in_transit)} orders assigned / in transit")
-
-    if in_transit.empty:
-        st.info("No orders in transit.")
-        return
-
+def _render_in_transit(in_transit, drivers_df, data_manager):
     # Build driver list for reassignment
     if not drivers_df.empty:
         all_driver_names = drivers_df['name'].tolist()
     else:
         all_driver_names = []
 
-    # Pagination
-    total_transit = len(in_transit)
-    total_transit_pages = max(1, (total_transit + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-    if total_transit > ITEMS_PER_PAGE:
-        t_col1, t_col2, t_col3 = st.columns([1, 2, 1])
-        current_transit_page = st.session_state.get('transit_page', 1)
-        current_transit_page = min(current_transit_page, total_transit_pages)
-        with t_col1:
-            if st.button("← Prev", disabled=current_transit_page <= 1, use_container_width=True, key="transit_prev"):
-                st.session_state['transit_page'] = current_transit_page - 1
-                st.rerun()
-        with t_col2:
-            st.markdown(f"<div style='text-align:center; padding:0.5rem;'>Page {current_transit_page} of {total_transit_pages}</div>", unsafe_allow_html=True)
-        with t_col3:
-            if st.button("Next →", disabled=current_transit_page >= total_transit_pages, use_container_width=True, key="transit_next"):
-                st.session_state['transit_page'] = current_transit_page + 1
-                st.rerun()
-        start_idx = (current_transit_page - 1) * ITEMS_PER_PAGE
-        in_transit = in_transit.iloc[start_idx:start_idx + ITEMS_PER_PAGE]
-
     for _, order in in_transit.iterrows():
+        current_status = order['status']
         order_id = order['order_id']
         current_driver = order.get('driver_id', '') or ''
         created_str = _fmt_sydney(order.get('created_at'))
         status_label = "In Transit" if order['status'] == 'in_transit' else "Assigned"
         badge_class = "status-in-transit" if order['status'] == 'in_transit' else "status-allocated"
         tracking = order.get('tracking_number', '')
-        tracking_line = f"<div style='font-family: monospace; font-size: 0.75rem; color: rgba(255,255,255,0.4);'>#{tracking}</div>" if tracking else ''
+        tracking_line = f"<div style='font-family: monospace; font-size: 0.75rem; color: #64748b;'>#{tracking}</div>" if tracking else ''
         eta_line = f"ETA {order['eta']}" if order.get('eta') else ''
 
         with st.expander(
@@ -865,7 +733,7 @@ def _render_in_transit(orders_df, drivers_df, data_manager):
                     if resolved_driver != current_driver:
                         updates['driver_id'] = resolved_driver
                     if updates:
-                        data_manager.update_order(order_id, **updates)
+                        data_manager.update_order(order_id, expected_status=current_status, expected_driver=order.get("assigned_id"), **updates)
                         st.success("✅ Order updated! Driver app will reflect changes on next refresh.")
                         st.rerun()
                     else:
@@ -880,60 +748,7 @@ def _render_in_transit(orders_df, drivers_df, data_manager):
                         st.error(f"Failed: {result.get('error', 'Unknown error')}")
 
 
-def _render_completed(orders_df):
-    # Add search field
-    search = st.text_input("Search completed orders...", placeholder="Order ID, customer name, tracking number, or address", key="completed_search")
-
-    if orders_df.empty:
-        st.info("No orders to display.")
-        return
-
-    completed = orders_df[orders_df['status'].isin(['delivered', 'failed'])]
-
-    # Apply search filter
-    if search:
-        mask = (
-            completed['order_id'].str.contains(search, case=False, na=False) |
-            completed['customer'].str.contains(search, case=False, na=False) |
-            completed['address'].str.contains(search, case=False, na=False)
-        )
-        if 'tracking_number' in completed.columns:
-            mask = mask | completed['tracking_number'].str.contains(search, case=False, na=False)
-        completed = completed[mask]
-
-    if completed.empty:
-        st.info("No completed orders yet.")
-        return
-
-    delivered_count = len(completed[completed['status'] == 'delivered'])
-    failed_count = len(completed[completed['status'] == 'failed'])
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.success(f"{delivered_count} delivered successfully")
-    with col2:
-        st.error(f"{failed_count} cancelled")
-
-    # Pagination
-    total_completed = len(completed)
-    total_comp_pages = max(1, (total_completed + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
-    if total_completed > ITEMS_PER_PAGE:
-        c_col1, c_col2, c_col3 = st.columns([1, 2, 1])
-        current_comp_page = st.session_state.get('completed_page', 1)
-        current_comp_page = min(current_comp_page, total_comp_pages)
-        with c_col1:
-            if st.button("← Prev", disabled=current_comp_page <= 1, use_container_width=True, key="comp_prev"):
-                st.session_state['completed_page'] = current_comp_page - 1
-                st.rerun()
-        with c_col2:
-            st.markdown(f"<div style='text-align:center; padding:0.5rem;'>Page {current_comp_page} of {total_comp_pages}</div>", unsafe_allow_html=True)
-        with c_col3:
-            if st.button("Next →", disabled=current_comp_page >= total_comp_pages, use_container_width=True, key="comp_next"):
-                st.session_state['completed_page'] = current_comp_page + 1
-                st.rerun()
-        start_idx = (current_comp_page - 1) * ITEMS_PER_PAGE
-        completed = completed.iloc[start_idx:start_idx + ITEMS_PER_PAGE]
-
+def _render_completed(completed, drivers_df, data_manager):
     for _, order in completed.iterrows():
         status_class = "status-delivered" if order['status'] == 'delivered' else "status-failed"
         order_id = order['order_id']
@@ -969,45 +784,12 @@ def _render_completed(orders_df):
                 <span class="status-badge status-{order['service_level']}">{order['service_level']}</span>
                 """, unsafe_allow_html=True)
 
-            # Proof of Delivery section
-            # Columns stored as proof_photo / proof_signature (raw base64 strings).
-            # Support both old (data-URL) and new (raw base64) formats.
-            def _as_data_url(b64_or_url, mime="image/jpeg"):
-                # Guard: None, NaN, empty string, or non-string values
-                if not isinstance(b64_or_url, str) or not b64_or_url.strip():
-                    return None
-                if b64_or_url.startswith("data:"):
-                    return b64_or_url  # already a data URL
-                return f"data:{mime};base64,{b64_or_url}"
-
-            # Try new column names first, fall back to old names
-            def _pod_val(new_key, old_key):
-                v = order.get(new_key)
-                if isinstance(v, str) and v.strip():
-                    return v
-                v = order.get(old_key)
-                if isinstance(v, str) and v.strip():
-                    return v
-                return None
-
-            pod_sig = _as_data_url(_pod_val('proof_signature', 'signature'))
-            pod_photo = _as_data_url(_pod_val('proof_photo', 'photo'))
-
-            if pod_sig or pod_photo:
-                st.markdown("---")
-                st.markdown("### 📸 Proof of Delivery")
-
-                pod_col1, pod_col2 = st.columns(2)
-
-                with pod_col1:
-                    if pod_sig:
-                        st.markdown("**Customer Signature:**")
-                        st.markdown(f'<img src="{pod_sig}" style="max-width: 100%; border: 1px solid #ddd; border-radius: 8px; background: white; padding: 10px;">', unsafe_allow_html=True)
-
-                with pod_col2:
-                    if pod_photo:
-                        st.markdown("**Delivery Photo:**")
-                        st.markdown(f'<img src="{pod_photo}" style="max-width: 100%; border: 1px solid #ddd; border-radius: 8px;">', unsafe_allow_html=True)
+            if not st.checkbox("Show proof of delivery", key=f"proof_{order['order_id']}"):
+                continue
+            if data_manager.data_mode != 'demo':
+                order = data_manager.store.get_order_by_id(order['order_id']) or {}
+            from views.operations import render_evidence
+            render_evidence(order, str(order.get('order_id')))
 
 
 def _render_inbound_receipts(data_manager):
@@ -1168,11 +950,11 @@ def render_client_view(orders_df, company_name: str):
 
     st.markdown(f"""
     <div style="padding: 1rem 0 0.5rem;">
-        <div style="font-family: 'DM Sans', sans-serif; font-size: 1.6rem; font-weight: 700; color: white;">
+        <div style="font-family: 'DM Sans', sans-serif; font-size: 1.6rem; font-weight: 700; color: #17212f;">
             📋 Order Status
         </div>
         <div style="font-family: 'Space Mono', monospace; font-size: 0.75rem;
-                    color: rgba(255,255,255,0.4); margin-top: 0.25rem; text-transform: uppercase;
+                    color: #64748b; margin-top: 0.25rem; text-transform: uppercase;
                     letter-spacing: 1px;">
             {company_name} &mdash; Partner Portal
         </div>
@@ -1201,11 +983,11 @@ def render_client_view(orders_df, company_name: str):
     if search:
         s = search.lower()
         mask = (
-            df.get('tracking_number', df.get('order_id', '')).astype(str).str.lower().str.contains(s, na=False)
-            | df.get('customer', '').astype(str).str.lower().str.contains(s, na=False)
-            | df.get('address', '').astype(str).str.lower().str.contains(s, na=False)
-            | df.get('suburb', '').astype(str).str.lower().str.contains(s, na=False)
-            | df.get('instructions', '').astype(str).str.lower().str.contains(s, na=False)
+            df.get('tracking_number', df.get('order_id', '')).astype(str).str.lower().str.contains(s, na=False, regex=False)
+            | df.get('customer', '').astype(str).str.lower().str.contains(s, na=False, regex=False)
+            | df.get('address', '').astype(str).str.lower().str.contains(s, na=False, regex=False)
+            | df.get('suburb', '').astype(str).str.lower().str.contains(s, na=False, regex=False)
+            | df.get('instructions', '').astype(str).str.lower().str.contains(s, na=False, regex=False)
         )
         df = df[mask]
 
@@ -1255,27 +1037,30 @@ def render_client_view(orders_df, company_name: str):
                 pass
 
         full_addr = ', '.join(filter(None, [address, suburb, postcode]))
+        from html import escape
+        tracking, customer, full_addr, ref_display, svc, label = (
+            escape(str(v)) for v in (tracking, customer, full_addr, ref_display, svc, label))
 
         st.markdown(f"""
-        <div style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+        <div style="background: #fff; border: 1px solid #dbe3ed;
                     border-radius: 12px; padding: 1rem 1.25rem; margin-bottom: 0.75rem;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 0.5rem;">
                 <div>
                     <span style="font-family: 'Space Mono', monospace; font-size: 0.95rem;
-                                 font-weight: 700; color: #a78bfa;">{tracking}</span>
-                    {f'<span style="font-family: Space Mono, monospace; font-size: 0.7rem; color: rgba(255,255,255,0.4); margin-left: 0.75rem;">REF: {ref_display}</span>' if ref_display else ''}
+                                 font-weight: 700; color: #805900;">{tracking}</span>
+                    {f'<span style="font-family: Space Mono, monospace; font-size: 0.7rem; color: #64748b; margin-left: 0.75rem;">REF: {ref_display}</span>' if ref_display else ''}
                 </div>
                 <span style="background: {badge_bg}; color: {badge_fg}; font-size: 0.72rem;
                              font-weight: 700; padding: 3px 10px; border-radius: 20px;
                              text-transform: uppercase; letter-spacing: 0.5px;">{label}</span>
             </div>
-            <div style="margin-top: 0.5rem; color: rgba(255,255,255,0.85); font-size: 0.9rem;">
+            <div style="margin-top: 0.5rem; color: #17212f; font-size: 0.9rem;">
                 {customer}
             </div>
-            <div style="margin-top: 0.2rem; color: rgba(255,255,255,0.45); font-size: 0.8rem;">
+            <div style="margin-top: 0.2rem; color: #495b73; font-size: 0.8rem;">
                 {full_addr}
             </div>
-            <div style="margin-top: 0.5rem; display: flex; gap: 1.5rem; font-size: 0.75rem; color: rgba(255,255,255,0.4);">
+            <div style="margin-top: 0.5rem; display: flex; gap: 1.5rem; font-size: 0.75rem; color: #64748b;">
                 <span>📦 {parcels} parcel{'s' if parcels != 1 else ''}</span>
                 <span>⚡ {svc}</span>
                 <span>🕐 {created_str}</span>

@@ -1,16 +1,21 @@
 [server]
 headless = true
-enableCORS = false
-enableXsrfProtection = false
+enableCORS = true
+enableXsrfProtection = true
 maxMessageSize = 200
 
 [browser]
 gatherUsageStats = false
-serverAddress = "warexlogistics.up.railway.app"
+serverAddress = "app.warexlogistics.com.au"
 
 [client]
 toolbarMode = "minimal"
 showErrorDetails = false
 
 [theme]
-base = "dark"
+base = "light"
+primaryColor = "#d99b00"
+backgroundColor = "#f5f7fa"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#17212f"
+font = "sans serif"

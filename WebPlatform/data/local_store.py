@@ -29,6 +29,8 @@ class LocalStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self._create_tables()
         self._migrate()
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_zone ON orders(zone)")
+        self.conn.commit()
 
     def _create_tables(self):
         self.conn.executescript('''
@@ -195,7 +197,6 @@ class LocalStore:
             CREATE INDEX IF NOT EXISTS idx_orders_driver_id ON orders(driver_id);
             CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
             CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
-            CREATE INDEX IF NOT EXISTS idx_orders_zone ON orders(zone);
             CREATE INDEX IF NOT EXISTS idx_orders_status_created ON orders(status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_orders_driver_status ON orders(driver_id, status);
             CREATE INDEX IF NOT EXISTS idx_run_orders_run_id ON run_orders(run_id);
@@ -210,6 +211,10 @@ class LocalStore:
 
     def _migrate(self):
         """Add columns that may not exist in older databases."""
+        admin_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(admin_users)")}
+        for column, definition in [("role", "TEXT DEFAULT 'admin'"), ("company_name", "TEXT")]:
+            if column not in admin_columns:
+                self.conn.execute(f"ALTER TABLE admin_users ADD COLUMN {column} {definition}")
         existing = {row[1] for row in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
         new_cols = {
             'pickup_address': 'TEXT',
@@ -430,7 +435,7 @@ class LocalStore:
 
     def save_driver(self, driver_data):
         self.conn.execute('''
-            INSERT OR REPLACE INTO drivers
+            INSERT INTO drivers
             (driver_id, name, vehicle_type, plate, status, current_zone, phone,
              deliveries_today, success_rate, rating, active_orders, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -467,6 +472,8 @@ class LocalStore:
         self.conn.commit()
 
     def delete_driver(self, driver_id):
+        self.conn.execute("DELETE FROM driver_tokens WHERE driver_id=?", (driver_id,))
+        self.conn.execute("DELETE FROM driver_credentials WHERE driver_id=?", (driver_id,))
         self.conn.execute("DELETE FROM drivers WHERE driver_id=?", (driver_id,))
         self.conn.commit()
 
@@ -614,7 +621,7 @@ class LocalStore:
 
     def get_run_orders(self, run_id):
         query = '''
-            SELECT ro.*, o.customer, o.address, o.suburb, o.postcode, o.service_level, o.parcels
+            SELECT ro.run_id,ro.order_id,ro.stop_sequence,o.status,o.driver_id,o.state,o.customer, o.address, o.suburb, o.postcode, o.service_level, o.parcels
             FROM run_orders ro
             JOIN orders o ON ro.order_id = o.order_id
             WHERE ro.run_id = ?
@@ -717,17 +724,25 @@ class LocalStore:
 
     # === Admin Users ===
 
-    def create_admin_user(self, username, password_hash, salt):
+    def create_admin_user(self, username, password_hash, salt, role="admin", company_name=""):
         self.conn.execute(
-            "INSERT INTO admin_users (username, password_hash, salt) VALUES (?, ?, ?)",
-            (username, password_hash, salt),
+            "INSERT INTO admin_users (username, password_hash, salt, role, company_name) VALUES (?, ?, ?, ?, ?)",
+            (username, password_hash, salt, role, company_name),
         )
         self.conn.commit()
 
     def get_admin_user(self, username):
-        return self.conn.execute(
+        row = self.conn.execute(
             "SELECT * FROM admin_users WHERE LOWER(username) = LOWER(?)", (username,)
         ).fetchone()
+        return dict(row) if row else None
+
+    def get_role_for_token(self, token):
+        row = self.conn.execute(
+            "SELECT a.role FROM session_tokens s JOIN admin_users a ON a.username = s.username "
+            "WHERE s.token = ? AND s.expires_at > ?", (token, _now().isoformat())
+        ).fetchone()
+        return row['role'] if row else None
 
     def admin_user_count(self):
         row = self.conn.execute("SELECT COUNT(*) as cnt FROM admin_users").fetchone()
@@ -849,15 +864,15 @@ class LocalStore:
     def get_messages_for_driver(self, driver_id, limit=100):
         """Get all messages for a specific driver (conversation thread)."""
         rows = self.conn.execute(
-            "SELECT * FROM messages WHERE driver_id = ? ORDER BY sent_at ASC LIMIT ?",
+            "SELECT * FROM messages WHERE driver_id = ? ORDER BY sent_at DESC, id DESC LIMIT ?",
             (driver_id, limit),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in reversed(rows)]
 
     def get_all_messages(self, limit=500):
         """Get all messages for the admin dashboard."""
         df = pd.read_sql_query(
-            "SELECT * FROM messages ORDER BY sent_at ASC LIMIT ?",
+            "SELECT * FROM messages ORDER BY sent_at DESC, id DESC LIMIT ?",
             self.conn,
             params=(limit,),
         )
@@ -876,13 +891,13 @@ class LocalStore:
             ).fetchone()
         return row['cnt'] if row else 0
 
-    def mark_messages_read(self, driver_id):
-        """Mark all inbound messages from a driver as read."""
-        self.conn.execute(
-            "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='inbound'",
-            (driver_id,),
-        )
-        self.conn.commit()
+    def mark_messages_read(self, driver_id, ids):
+        if ids:
+            self.conn.executemany(
+                "UPDATE messages SET is_read=1 WHERE driver_id=? AND direction='inbound' AND id=?",
+                [(driver_id, mid) for mid in ids],
+            )
+            self.conn.commit()
 
     def get_driver_unread_counts(self):
         """Return {driver_id: unread_count} for all drivers with unread messages."""

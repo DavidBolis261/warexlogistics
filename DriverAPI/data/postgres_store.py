@@ -14,7 +14,10 @@ _SYDNEY_TZ = ZoneInfo('Australia/Sydney')
 
 def _now():
     return datetime.now(_SYDNEY_TZ).replace(tzinfo=None)
-from sqlalchemy.pool import NullPool
+from threading import Lock
+
+_engines = {}
+_init_lock = Lock()
 import logging
 
 logger = logging.getLogger(__name__)
@@ -30,19 +33,28 @@ class PostgresStore:
         if not self.database_url:
             raise ValueError("DATABASE_URL environment variable not set")
 
-        # Create SQLAlchemy engine with connection timeouts for Railway
-        self.engine = create_engine(
-            self.database_url,
-            poolclass=NullPool,  # Railway recommendation — no pool, fresh connection each time
-            echo=False,
-            connect_args={
-                'connect_timeout': 10,         # 10s to establish connection
-                'options': '-c statement_timeout=30000',  # 30s max query time
-            },
-        )
+        # Use the installed driver explicitly; SQLAlchemy 2.1 changed its default.
+        from sqlalchemy.engine import make_url
+        self.database_url = make_url(self.database_url).set(drivername="postgresql+psycopg2")
 
-        # Create tables on first run
-        self._create_tables()
+        # Each service owns one bounded pool per process and database.
+        key = (os.getpid(), self.database_url)
+        with _init_lock:
+            if key in _engines:
+                self.engine = _engines[key]
+                return
+            self.engine = create_engine(
+                self.database_url, pool_size=5, max_overflow=5, pool_timeout=10,
+                pool_pre_ping=True, pool_recycle=900,
+                connect_args={'connect_timeout': 10, 'options': '-c statement_timeout=30000'},
+            )
+            try:
+                if os.getenv("WAREX_SCHEMA_MANAGED") != "1":
+                    self._create_tables()
+            except Exception:
+                self.engine.dispose()
+                raise
+            _engines[key] = self.engine
 
     def _create_tables(self):
         """Create all necessary tables if they don't exist."""
@@ -244,17 +256,21 @@ class PostgresStore:
             conn.commit()
 
         logger.info("✅ PostgreSQL tables created/verified")
-        # Run column migrations in isolated transactions (safe to re-run)
         self._migrate_columns()
 
     def _migrate_columns(self):
-        """Add new columns to existing tables.
-
-        Uses IF NOT EXISTS (Postgres 9.6+) to avoid DuplicateColumn errors
-        entirely.  Each migration still runs in its own autocommit connection
-        as an extra safety net — if one fails the rest still execute.
-        """
+        """Skip existing columns and fail visibly on a blocked migration."""
         migrations = [
+            ('orders', 'country', 'TEXT'),
+            ('orders', 'address2', 'TEXT'),
+            ('orders', 'delivery_company', 'TEXT'),
+            ('orders', 'pickup_address', 'TEXT'),
+            ('orders', 'pickup_suburb', 'TEXT'),
+            ('orders', 'pickup_state', 'TEXT'),
+            ('orders', 'pickup_postcode', 'TEXT'),
+            ('orders', 'pickup_contact', 'TEXT'),
+            ('orders', 'pickup_phone', 'TEXT'),
+
             # (table, column_name, column_definition)
             ('orders', 'proof_photo',          'TEXT'),
             ('orders', 'proof_signature',      'TEXT'),
@@ -268,22 +284,16 @@ class PostgresStore:
             ('drivers', 'device_token',        'TEXT'),
             ('orders',  'weight',              'NUMERIC(10,2)'),
         ]
-        for table, col, col_def in migrations:
-            try:
-                conn = self.engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-                try:
-                    # Short lock_timeout so a busy table fails fast instead of
-                    # blocking for the full statement_timeout (30 s per column).
-                    conn.execute(text("SET lock_timeout = '3s'"))
-                    conn.execute(text(
-                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}"
-                    ))
-                finally:
-                    conn.close()
-            except Exception:
-                pass  # Column exists, table locked, or other harmless issue
+        with self.engine.begin() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            existing = set(conn.execute(text("""
+                SELECT table_name, column_name FROM information_schema.columns
+                WHERE table_schema=current_schema()
+            """)).tuples())
+            for table, col, col_def in migrations:
+                if (table, col) not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
 
-    # Delegate all methods to use SQL queries
     def get_orders(self):
         """Get all orders."""
         return pd.read_sql("SELECT * FROM orders ORDER BY created_at DESC", self.engine)
@@ -305,7 +315,7 @@ class PostgresStore:
         """Get all orders for a driver including delivered/failed — used for stats."""
         return pd.read_sql(
             """
-            SELECT status, order_date FROM orders
+            SELECT status, order_date, delivered_at FROM orders
             WHERE driver_id = %(driver_id)s
             ORDER BY created_at DESC
             """,
@@ -481,13 +491,6 @@ class PostgresStore:
                     :driver_id, :name, :vehicle_type, :plate, :status, :current_zone, :phone,
                     :deliveries_today, :success_rate, :rating, :active_orders, CURRENT_TIMESTAMP
                 )
-                ON CONFLICT (driver_id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    vehicle_type = EXCLUDED.vehicle_type,
-                    plate = EXCLUDED.plate,
-                    status = EXCLUDED.status,
-                    current_zone = EXCLUDED.current_zone,
-                    phone = EXCLUDED.phone
             """), {
                 'driver_id': driver_data['driver_id'],
                 'name': driver_data['name'],
@@ -519,6 +522,12 @@ class PostgresStore:
     def delete_driver(self, driver_id):
         """Delete driver."""
         with self.engine.connect() as conn:
+            conn.execute(text("SELECT driver_id FROM drivers WHERE driver_id=:id FOR UPDATE"), {'id':driver_id})
+            if conn.scalar(text("""SELECT EXISTS(SELECT FROM orders WHERE driver_id=:id
+                AND status IN ('pending','allocated','in_transit'))"""), {'id':driver_id}):
+                raise ValueError("Reassign unfinished orders before deleting this driver.")
+            for table in ('driver_credentials', 'driver_tokens'):
+                conn.execute(text(f"DELETE FROM {table} WHERE driver_id=:driver"), {'driver': driver_id})
             conn.execute(text("DELETE FROM drivers WHERE driver_id = :driver_id"), {'driver_id': driver_id})
             conn.commit()
 
@@ -674,7 +683,7 @@ class PostgresStore:
             """
             SELECT o.* FROM orders o
             JOIN run_orders ro ON o.order_id = ro.order_id
-            WHERE ro.run_id = :run_id
+            WHERE ro.run_id = %(run_id)s
             ORDER BY ro.stop_sequence
             """,
             self.engine,
@@ -844,7 +853,9 @@ class PostgresStore:
         """Return token data if valid and not expired, else None."""
         with self.engine.connect() as conn:
             result = conn.execute(text("""
-                SELECT driver_id, phone, expires_at FROM driver_tokens
+                SELECT t.driver_id,t.phone,t.expires_at FROM driver_tokens t
+                JOIN drivers d ON d.driver_id=t.driver_id AND d.phone=t.phone
+                JOIN driver_credentials c ON c.driver_id=t.driver_id
                 WHERE token = :token AND expires_at > CURRENT_TIMESTAMP
             """), {'token': token})
             row = result.fetchone()
@@ -992,14 +1003,14 @@ class PostgresStore:
             conn.commit()
         return row[0] if row else None
 
-    def get_messages_for_driver(self, driver_id, limit=100):
+    def get_messages_for_driver(self, driver_id, limit=100, before=None):
         """Get all messages for a specific driver (conversation thread)."""
         result = pd.read_sql(
-            "SELECT * FROM messages WHERE driver_id = %(driver_id)s ORDER BY sent_at ASC LIMIT %(limit)s",
+            "SELECT * FROM messages WHERE driver_id = %(driver_id)s AND (%(before)s IS NULL OR id<%(before)s) ORDER BY id DESC LIMIT %(limit)s",
             self.engine,
-            params={'driver_id': driver_id, 'limit': limit},
+            params={'driver_id': driver_id, 'limit': limit, 'before':before},
         )
-        return result.to_dict('records')
+        return result.iloc[::-1].to_dict('records')
 
     def get_unread_count(self, driver_id=None):
         """Count unread outbound messages (admin→driver) for a driver."""
@@ -1015,11 +1026,11 @@ class PostgresStore:
                 """))
             return result.fetchone()[0]
 
-    def mark_messages_read(self, driver_id):
-        """Mark all outbound messages to a driver as read (driver has seen them)."""
-        with self.engine.connect() as conn:
-            conn.execute(text("""
-                UPDATE messages SET is_read=TRUE
-                WHERE driver_id=:driver_id AND direction='outbound'
-            """), {'driver_id': driver_id})
-            conn.commit()
+    def mark_messages_read(self, driver_id, ids):
+        if ids:
+            with self.engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE messages SET is_read=TRUE
+                    WHERE driver_id=:driver AND direction='outbound'
+                    AND NOT is_read AND id=ANY(:ids)
+                """), {'driver': driver_id, 'ids': ids})

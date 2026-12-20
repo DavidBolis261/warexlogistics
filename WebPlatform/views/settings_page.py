@@ -1,4 +1,5 @@
 import json
+import os
 import streamlit as st
 from datetime import datetime
 
@@ -8,27 +9,15 @@ from config.settings import wms_config
 def render(data_manager):
     st.markdown('<div class="section-header">System Settings</div>', unsafe_allow_html=True)
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "General", "Email Notifications", "WMS Integration", "Zones & Routing", "API Log",
-    ])
-
-    with tab1:
-        _render_general(data_manager)
-
-    with tab2:
-        _render_email_settings(data_manager)
-
-    with tab3:
-        _render_wms_integration(data_manager)
-
-    with tab4:
-        _render_zones(data_manager)
-
-    with tab5:
-        _render_api_log(data_manager)
+    sections = {"General": _render_general, "Email Notifications": _render_email_settings,
+                "WMS Integration": _render_wms_integration, "Zones & Routing": _render_zones,
+                "API Log": _render_api_log}
+    section = st.radio("Settings section", list(sections), horizontal=True, label_visibility="collapsed")
+    sections[section](data_manager)
 
 
 def _render_general(data_manager):
+    settings = data_manager.get_all_settings()
     st.markdown("### General Settings")
 
     with st.form("general_settings_form"):
@@ -37,44 +26,44 @@ def _render_general(data_manager):
         with col1:
             company_name = st.text_input(
                 "Company Name",
-                value=data_manager.get_setting('company_name', 'WAREX LOGISTICS'),
+                value=settings.get('company_name', 'WAREX LOGISTICS'),
             )
             contact_email = st.text_input(
                 "Primary Contact Email",
-                value=data_manager.get_setting('contact_email', 'ops@sydneymetrocourier.com.au'),
+                value=settings.get('contact_email', 'ops@sydneymetrocourier.com.au'),
             )
             support_phone = st.text_input(
                 "Support Phone",
-                value=data_manager.get_setting('support_phone', '1300 DELIVER'),
+                value=settings.get('support_phone', '1300 DELIVER'),
             )
 
         with col2:
             timezone_options = ["Australia/Sydney", "Australia/Melbourne", "Australia/Brisbane"]
-            current_tz = data_manager.get_setting('timezone', 'Australia/Sydney')
+            current_tz = settings.get('timezone', 'Australia/Sydney')
             tz_index = timezone_options.index(current_tz) if current_tz in timezone_options else 0
             timezone = st.selectbox("Timezone", timezone_options, index=tz_index)
 
             date_format_options = ["DD/MM/YYYY", "MM/DD/YYYY", "YYYY-MM-DD"]
-            current_df = data_manager.get_setting('date_format', 'DD/MM/YYYY')
+            current_df = settings.get('date_format', 'DD/MM/YYYY')
             df_index = date_format_options.index(current_df) if current_df in date_format_options else 0
             date_format = st.selectbox("Date Format", date_format_options, index=df_index)
 
             service_options = ["standard", "express", "economy"]
-            current_sl = data_manager.get_setting('default_service_level', 'standard')
+            current_sl = settings.get('default_service_level', 'standard')
             sl_index = service_options.index(current_sl) if current_sl in service_options else 0
             default_service = st.selectbox("Default Service Level", service_options, index=sl_index)
 
         st.markdown("### Operating Hours")
         col1, col2 = st.columns(2)
         with col1:
-            saved_start = data_manager.get_setting('operating_start_time', '06:00')
+            saved_start = settings.get('operating_start_time', '06:00')
             start_time = st.time_input("Start Time", datetime.strptime(saved_start, "%H:%M"))
         with col2:
-            saved_end = data_manager.get_setting('operating_end_time', '21:00')
+            saved_end = settings.get('operating_end_time', '21:00')
             end_time = st.time_input("End Time", datetime.strptime(saved_end, "%H:%M"))
 
         all_days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-        saved_days = data_manager.get_setting('operating_days', None)
+        saved_days = settings.get('operating_days', None)
         if saved_days:
             try:
                 default_days = json.loads(saved_days)
@@ -103,6 +92,7 @@ def _render_general(data_manager):
 
 
 def _render_email_settings(data_manager):
+    settings = data_manager.get_all_settings()
     st.markdown("### Email Notifications")
     st.caption("Send automated emails to customers when orders are created or status changes. Powered by Resend.")
 
@@ -116,13 +106,14 @@ def _render_email_settings(data_manager):
     with st.form("email_settings_form"):
         enabled = st.toggle(
             "Enable email notifications",
-            value=data_manager.get_setting('email_notifications_enabled', 'false').lower() == 'true',
+            value=bool(os.getenv('RESEND_API_KEY')) or settings.get('email_notifications_enabled', 'false').lower() == 'true',
+            disabled=bool(os.getenv('RESEND_API_KEY')),
+            help='Managed through Railway when RESEND_API_KEY is set.',
         )
 
         st.markdown("### Resend API")
         st.caption("Sign up at [resend.com](https://resend.com), add your domain, and get your API key.")
 
-        import os
         api_key_env = os.environ.get('RESEND_API_KEY', '')
 
         col1, col2 = st.columns(2)
@@ -137,15 +128,15 @@ def _render_email_settings(data_manager):
             else:
                 resend_api_key = st.text_input(
                     "Resend API Key",
-                    value=data_manager.get_setting('resend_api_key', ''),
+                    value='', placeholder='Leave blank to keep the current key',
                     type="password",
-                    placeholder="re_xxxxxxxxx",
                 )
 
         with col2:
             from_email = st.text_input(
                 "From Email Address",
-                value=data_manager.get_setting('email_from_address', ''),
+                value=os.getenv('EMAIL_FROM_ADDRESS') or settings.get('email_from_address', ''),
+                disabled=bool(os.getenv('EMAIL_FROM_ADDRESS')),
                 placeholder="info@warexlogistics.com.au",
                 help="Must match a verified domain in your Resend account",
             )
@@ -153,7 +144,8 @@ def _render_email_settings(data_manager):
         st.markdown("### Website")
         site_domain = st.text_input(
             "Your Website Domain (for tracking links in emails)",
-            value=data_manager.get_setting('site_domain', ''),
+            value=os.getenv('SITE_DOMAIN') or settings.get('site_domain', ''),
+            disabled=bool(os.getenv('SITE_DOMAIN')),
             placeholder="warexlogistics.com.au",
         )
 
@@ -240,15 +232,13 @@ def _render_wms_integration(data_manager):
     st.markdown("### Data Mode")
     data_mode = st.radio(
         "Select how the dashboard operates",
-        ["Demo Mode (mock data)", "Local Only (SQLite)", "Live (push to .wms + local store)"],
-        index=2 if wms_config.is_configured else 1,
+        ["Warex database only", "Live (push to .wms + local store)"],
+        index=int(data_manager.data_mode == 'live'),
     )
     st.session_state['data_mode'] = data_mode
     # Keep DataManager in sync — it no longer reads session_state itself
     if 'Live' in data_mode and wms_config.is_configured:
         data_manager.set_mode('live')
-    elif 'Demo' in data_mode:
-        data_manager.set_mode('demo')
     else:
         data_manager.set_mode('local')
 
@@ -290,7 +280,7 @@ def _render_wms_integration(data_manager):
             )
             api_key = st.text_input(
                 "API Key",
-                value=wms_config.api_key,
+                value='', placeholder='Leave blank to keep the current key',
                 type="password",
                 help="Provided by Thomax",
             )
@@ -300,14 +290,28 @@ def _render_wms_integration(data_manager):
 
         col1, col2 = st.columns(2)
         with col1:
-            save_to_env = st.checkbox("Save to .env file (persists across restarts)", value=True)
+            save_to_env = False
+            if not os.getenv('DATABASE_URL'):
+                save_to_env = st.checkbox("Save to local .env file", value=False)
+            else:
+                st.caption("Session only. Use Railway variables for persistent WMS settings.")
         with col2:
             pass
 
         submitted = st.form_submit_button("Save WMS Credentials", use_container_width=True, type="primary")
 
         if submitted:
+            import re
+            if not re.fullmatch(r'[a-zA-Z0-9-]+',cluster) or any(
+                    '\n' in v or '\r' in v for v in [instance_code,tenant_code,warehouse_code,api_key]):
+                st.error('Check the cluster name and use single-line values.')
+                return
+            if cluster != wms_config.cluster and not api_key:
+                st.error("Enter the API key for this cluster.")
+                return
+            api_key = api_key or wms_config.api_key
             wms_config.save_to_session(cluster, instance_code, tenant_code, warehouse_code, api_key)
+            data_manager._client = None
             if save_to_env:
                 wms_config.save_to_env_file(cluster, instance_code, tenant_code, warehouse_code, api_key)
             st.success("Credentials saved!")
@@ -336,20 +340,16 @@ def _render_wms_integration(data_manager):
 
 
 def _render_zones(data_manager):
+    settings = data_manager.get_all_settings()
     st.markdown("### Delivery Zones")
 
     zones_df = data_manager.get_zones()
 
-    if zones_df.empty:
-        st.info("No zones configured. Default zones will be created.")
-        return
-
+    from data.order_queries import suburbs as parse_suburbs
+    st.caption("Dispatch zones organise runs. They do not change carrier rates or service coverage.")
     for _, zone in zones_df.iterrows():
         zone_name = zone['zone_name']
-        try:
-            suburbs = json.loads(zone['suburbs']) if zone['suburbs'] else []
-        except (json.JSONDecodeError, TypeError):
-            suburbs = []
+        suburbs = parse_suburbs(zone['suburbs'])
 
         with st.expander(f"{zone_name} ({len(suburbs)} suburbs)"):
             with st.form(f"zone_form_{zone_name}"):
@@ -419,8 +419,10 @@ def _render_zones(data_manager):
         submitted = st.form_submit_button("Create Zone", use_container_width=True, type="primary")
 
         if submitted:
-            if not new_zone_name:
-                st.error("Zone name is required")
+            new_zone_name = new_zone_name.strip()
+            if not new_zone_name or new_zone_name.casefold() in (
+                {name.casefold() for name in zones_df.zone_name} | {'unzoned','all zones','none'}):
+                st.error("Enter a unique zone name.")
             else:
                 parsed_suburbs = [s.strip() for s in new_suburbs.split(',') if s.strip()]
                 data_manager.save_zone({
@@ -434,38 +436,16 @@ def _render_zones(data_manager):
                 st.rerun()
 
     st.markdown("---")
-    # st.markdown("### Routing Preferences")
-
-    # with st.form("routing_prefs_form"):
-    #     max_stops = st.slider(
-    #         "Default max stops per run",
-    #         5, 30,
-    #         int(data_manager.get_setting('max_stops_per_run', '15')),
-    #     )
-    #     # max_duration = st.slider(
-    #     #     "Max run duration (hours)",
-    #     #     2, 8,
-    #     #     int(data_manager.get_setting('max_run_duration', '4')),
-    #     # )
-    #     avoid_tolls = st.checkbox(
-    #         "Avoid toll roads",
-    #         value=data_manager.get_setting('avoid_tolls', 'False') == 'True',
-    #     )
-    #     express_priority = st.checkbox(
-    #         "Prioritize express deliveries",
-    #         value=data_manager.get_setting('express_priority', 'True') == 'True',
-    #     )
-
-    #     submitted = st.form_submit_button("Save Routing Preferences", use_container_width=True)
-
-    #     if submitted:
-    #         data_manager.save_settings({
-    #             'max_stops_per_run': str(max_stops),
-    #             'max_run_duration': str(max_duration),
-    #             'avoid_tolls': str(avoid_tolls),
-    #             'express_priority': str(express_priority),
-    #         })
-    #         st.success("Routing preferences saved!")
+    st.markdown("### Routing preferences")
+    st.caption("Planning defaults for dispatch. Toll avoidance and express priority are preferences for dispatch; automated route optimisation is not connected.")
+    with st.form("routing_prefs_form"):
+        max_stops = st.slider("Default max stops per run", 5, 50, int(settings.get('max_stops_per_run', '15')))
+        max_duration = st.slider("Target run duration (hours)", 2, 12, int(settings.get('max_run_duration', '4')))
+        avoid_tolls = st.checkbox("Prefer avoiding toll roads", value=settings.get('avoid_tolls', 'False') == 'True')
+        express_priority = st.checkbox("Prioritise express deliveries", value=settings.get('express_priority', 'True') == 'True')
+        if st.form_submit_button("Save routing preferences"):
+            data_manager.save_settings({'max_stops_per_run':str(max_stops),'max_run_duration':str(max_duration),'avoid_tolls':str(avoid_tolls),'express_priority':str(express_priority)})
+            st.success("Routing preferences saved.")
 
 
 def _render_api_log(data_manager):

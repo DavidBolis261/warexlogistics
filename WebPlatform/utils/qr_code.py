@@ -54,8 +54,12 @@ def generate_shipping_label_html(order_data: dict) -> str:
     order_number = order_data.get('order_id', '')
     qr_code_img = generate_qr_code(order_number, size=200)
 
+    from html import escape
+    order_number = escape(str(order_number))
+    order_data = {k: escape(str(v)) if v is not None else '' for k,v in order_data.items()}
     html = f"""
     <div style="
+        box-sizing: border-box;
         width: 4in;
         height: 6in;
         border: 2px solid black;
