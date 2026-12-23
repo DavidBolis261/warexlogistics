@@ -604,19 +604,17 @@ class LocalStore:
         self.conn.commit()
 
     def get_runs(self, status=None):
+        query = """SELECT r.*, CASE WHEN r.status='cancelled' THEN 0 ELSE (
+            SELECT COUNT(*) FROM run_orders ro JOIN orders o USING(order_id)
+            WHERE ro.run_id=r.run_id AND o.driver_id=r.driver_id AND o.status='failed'
+        ) END AS failed_stops FROM runs r"""
         if status:
-            query = "SELECT * FROM runs WHERE status=? ORDER BY created_at DESC"
-            df = pd.read_sql_query(query, self.conn, params=(status,))
-        else:
-            df = pd.read_sql_query("SELECT * FROM runs ORDER BY created_at DESC", self.conn)
+            query += " WHERE r.status=?"
+        df = pd.read_sql_query(query + " ORDER BY r.created_at DESC", self.conn,
+                               params=(status,) if status else ())
         if not df.empty:
             df['created_at'] = pd.to_datetime(df['created_at'])
-            # Vectorized progress calculation
-            df['progress'] = 0.0
-            has_stops = df['total_stops'] > 0
-            df.loc[has_stops, 'progress'] = (
-                df.loc[has_stops, 'completed'] / df.loc[has_stops, 'total_stops'] * 100
-            )
+            df['progress'] = ((df.completed + df.failed_stops) / df.total_stops.replace(0, 1) * 100).clip(0, 100)
         return df
 
     def get_run_orders(self, run_id):

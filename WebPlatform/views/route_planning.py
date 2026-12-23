@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 from html import escape
+from data.run_progress import stop_summary
 import pydeck as pdk
 from datetime import datetime
 
@@ -270,14 +271,12 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                 for _, run in active_runs.iterrows():
                     progress = run.get('progress', 0)
                     progress_color = "#10b981" if progress > 70 else "#fbbf24" if progress > 40 else "#3b82f6"
-                    completed = run.get('completed', 0)
-                    total_stops = run.get('total_stops', 0)
 
                     st.markdown(f"""
                     <div class="order-card">
                         <div class="order-id">{run['run_id']}</div>
                         <div class="order-customer">{escape(str(run.get('driver_name', 'Unassigned')))}</div>
-                        <div class="order-address">{escape(str(run.get('zone', '')))} &bull; {completed}/{total_stops} stops</div>
+                        <div class="order-address">{escape(str(run.get('zone', '')))} &bull; {stop_summary(run)}</div>
                         <div style="margin-top: 0.75rem; background: rgba(255,255,255,0.1); border-radius: 4px; height: 6px; overflow: hidden;">
                             <div style="background: {progress_color}; height: 100%; width: {progress}%;"></div>
                         </div>
@@ -319,7 +318,7 @@ def render(orders_df, drivers_df, runs_df, data_manager):
                         <div>
                             <div class="order-id">{run['run_id']}</div>
                             <div class="order-customer">{escape(str(run.get('driver_name', '')))} &bull; {escape(str(run.get('zone', '')))}</div>
-                            <div class="order-address">{run.get('completed', 0)}/{run.get('total_stops', 0)} stops</div>
+                            <div class="order-address">{stop_summary(run)}</div>
                         </div>
                         <span class="status-badge" style="color: {status_color};">{run['status']}</span>
                     </div>

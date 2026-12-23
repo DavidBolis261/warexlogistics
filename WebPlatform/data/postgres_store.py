@@ -601,9 +601,13 @@ class PostgresStore:
     def get_runs(self):
         """Get all runs."""
         with self.engine.connect() as db:
-            rows = db.execute(text("""SELECT * FROM runs WHERE status='active'
+            rows = db.execute(text("""SELECT r.*, CASE WHEN r.status='cancelled' THEN 0 ELSE (
+                SELECT COUNT(*) FROM run_orders ro JOIN orders o USING(order_id)
+                WHERE ro.run_id=r.run_id AND o.driver_id=r.driver_id AND o.status='failed'
+            ) END AS failed_stops FROM (
+                SELECT * FROM runs WHERE status='active'
                 UNION ALL (SELECT * FROM runs WHERE status<>'active' ORDER BY created_at DESC LIMIT 10)
-                ORDER BY created_at DESC"""))
+            ) r ORDER BY r.created_at DESC"""))
             return pd.DataFrame(rows.fetchall(), columns=rows.keys())
 
     def save_run(self, run_data):

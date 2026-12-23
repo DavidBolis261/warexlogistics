@@ -371,7 +371,9 @@ class DataManager:
             return generate_mock_runs(15)
         runs = self.store.get_runs()
         if not runs.empty:
-            runs['progress'] = (runs['completed'] / runs['total_stops'].replace(0, 1) * 100).clip(0, 100)
+            # A failed attempt closes a stop without adding a successful delivery.
+            finished = runs['completed'].fillna(0) + runs.get('failed_stops', 0)
+            runs['progress'] = (finished / runs['total_stops'].replace(0, 1) * 100).clip(0, 100)
         return runs
 
     def create_run(self, zone, driver_id, driver_name, order_ids):
