@@ -1,5 +1,6 @@
 import re
 from html import escape
+from data.run_progress import stop_summary
 import streamlit as st
 import pandas as pd
 import pydeck as pdk
@@ -321,15 +322,13 @@ def render(orders_df, drivers_df, runs_df, data_manager=None):
                 for _, run in active_runs.iterrows():
                     progress = run.get('progress', 0)
                     progress_color = "#10b981" if progress > 70 else "#fbbf24" if progress > 40 else "#3b82f6"
-                    completed = run.get('completed', 0)
-                    total_stops = run.get('total_stops', 0)
                     st.markdown(f"""
                     <div class="order-card">
                         <div style="display: flex; justify-content: space-between; align-items: flex-start;">
                             <div>
                                 <div class="order-id">{run['run_id']}</div>
                                 <div class="order-customer">{run.get('driver_name', 'Unassigned')} &bull; {escape(str(run.get('zone', '')))}</div>
-                                <div class="order-address">{completed}/{total_stops} stops</div>
+                                <div class="order-address">{stop_summary(run)}</div>
                             </div>
                             <div style="text-align: right;">
                                 <div style="font-family: 'Space Mono', monospace; font-size: 1.5rem; color: {progress_color}; font-weight: 700;">{int(progress)}%</div>

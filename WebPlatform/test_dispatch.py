@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from data.data_manager import DataManager
 from data.dispatch import DispatchConflict
+from data.run_progress import stop_summary
 from data.order_queries import orders, planning_zone, zone_lookup
 from data.outbox import process_one, enqueue
 from migrate import migrate
@@ -51,11 +52,26 @@ class DispatchTests(unittest.TestCase):
         self.assertFalse(self.dm.complete_run(run)['success'])
         self.dm.update_order(self.orders[0],status='failed',skip_email=True)
         self.assertFalse(self.dm.complete_run(run)['success'])
+        halfway = self.dm.get_runs().set_index('run_id').loc[run]
+        self.assertEqual((halfway.progress, halfway.completed, halfway.failed_stops), (50, 0, 1))
         self.dm.update_order(self.orders[1],status='delivered',skip_email=True)
         row=self.dm.get_runs().set_index('run_id').loc[run]
-        self.assertEqual((row.status,row.completed),('completed',1))
+        self.assertEqual((row.status,row.completed,row.progress),('completed',1,100))
+        self.assertEqual(stop_summary(row), '2/2 stops finished · 1 delivered · 1 failed')
         self.assertFalse(self.dm.cancel_run(run)['success'])
         self.assertEqual(self.dm.store.get_order_by_id(self.orders[0])['status'],'failed')
+
+    def test_cancelled_run_does_not_inherit_a_later_failure(self):
+        run = self.dm.create_run('CBD',self.driver,'Dispatch Test',self.orders)['run_id']
+        self.assertTrue(self.dm.cancel_run(run)['success'])
+        other = self.dm.create_run('CBD',self.driver,'Dispatch Test',self.orders)['run_id']
+        for oid in self.orders:
+            self.dm.update_order(oid,status='failed',skip_email=True)
+        rows = self.dm.get_runs().set_index('run_id')
+        self.assertEqual(stop_summary(rows.loc[run]), '0 delivered · 2 originally assigned')
+        self.assertEqual(rows.loc[run].failed_stops, 0)
+        self.assertEqual(rows.loc[other].progress, 100)
+        self.assertEqual(stop_summary(rows.loc[other]), '2/2 stops finished · 0 delivered · 2 failed')
 
     def test_stale_assignment_and_cancel(self):
         run = self.dm.create_run('CBD',self.driver,'Dispatch Test',self.orders)['run_id']
